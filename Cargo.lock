@@ -303,6 +303,7 @@ dependencies = [
  "maurus-crypto",
  "postcard",
  "serde",
+ "sha2",
  "subtle",
  "zeroize",
 ]
