@@ -22,6 +22,9 @@
 //! one exception is a disk failure during the commit itself
 //! ([`CoreError::Io`]), which leaves the outcome unknown.
 //!
+//! [`CoreError::Integrity`]: crate::CoreError::Integrity
+//! [`CoreError::Io`]: crate::CoreError::Io
+//!
 //! The local account is the only member in Phase 1. Places that assume this
 //! are marked "Phase 1".
 

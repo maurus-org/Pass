@@ -48,7 +48,16 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 
 # Features
-totp-rs = { version = "6", features = ["zeroize"] }
+# Default features off: they add a clock and a Google Authenticator import,
+# neither of which is used.
+totp-rs = { version = "6", default-features = false, features = ["alloc", "zeroize"] }
+# Not used directly. Present only to turn on `zeroize` for the MAC and hash
+# states inside totp-rs (they hold the TOTP secret), which does not forward
+# that feature. SHA-256 and SHA-512 are covered by `sha2` above. The `hmac`
+# line is only a safeguard: its feature is `digest/zeroize`, which `sha2`'s
+# `zeroize` already turns on.
+hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
+sha1 = { version = "0.11", default-features = false, features = ["zeroize"] }
 
 # CLI and system
 clap = { version = "4", features = ["derive"] }

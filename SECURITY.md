@@ -90,6 +90,9 @@ does not provide these protections yet.
     inner hash, and the HKDF-Expand `okm`/`prev` output blocks are left as
     stack temporaries during `kdf::derive`. The returned PRK and the keyed
     SHA-256 states are wiped (the `sha2` `zeroize` feature is enabled).
+    `totp_now` leaves the same kind of residue: the padded HMAC key block (the
+    TOTP seed, or its hash if the seed is longer than the block) and the HMAC
+    output stay on the stack.
   - The `unicode-normalization` iterator's small internal buffers used while
     NFC-normalising the master password.
 
