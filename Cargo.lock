@@ -232,6 +232,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpke"
+version = "0.15.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b4701beb608543585b5bfe6bb8e8b3cad9ed9164146917f438d40bd02878b38"
+dependencies = [
+ "aead",
+ "chacha20poly1305",
+ "curve25519-dalek",
+ "getrandom",
+ "hkdf",
+ "hybrid-array",
+ "rand_core",
+ "sha2",
+ "subtle",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -272,10 +291,12 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "hkdf",
+ "hpke",
  "poly1305",
  "secrecy",
  "serde",
  "sha2",
+ "subtle",
  "unicode-normalization",
  "x25519-dalek",
  "zeroize",

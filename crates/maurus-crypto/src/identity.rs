@@ -98,6 +98,11 @@ impl AccountKeys {
         self.0.as_ref().expect("account keys used after zeroize")
     }
 
+    /// The X25519 private key, for opening vault key wraps inside this crate.
+    pub(crate) fn x25519_secret(&self) -> &StaticSecret {
+        &self.secrets().x25519
+    }
+
     /// The matching public keys.
     ///
     /// # Panics
