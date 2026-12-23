@@ -38,7 +38,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - default m = 262144 KiB, t = 3, p = 4;
   - floor m ≥ 65536 KiB, t ≥ 3;
   - ceiling m ≤ 4194304 KiB, t ≤ 20, p ≤ 16.
-  - Tests may construct a `KdfParams::insecure_for_tests()` (m = 8 KiB, t = 1) that exists only under `cfg(any(test, feature = "test-util"))`. The production binary must never enable `test-util`.
+  - **No insecure parameters exist anywhere** (Task 3 ruling). Tests use `KdfParams::MINIMUM` (m = 65536, t = 3, p = 1, the floor); `argon2`/`blake2` are compiled at opt-level 3 in dev/test so this stays fast. The production binary must never enable `test-util` (a release build with it fails to compile).
 - **Master password:** NFC-normalized before the KDF.
 - **AAD encoding:** every AAD is built by `aad(label, parts)`, which writes the label and then each part, each prefixed by its length as a u32 big-endian. Labels are exactly:
   - `maurus/account-keys/v1`
@@ -140,7 +140,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - `pub struct KdfParams { pub m_kib: u32, pub t: u32, pub p: u32 }`
     - `KdfParams::DEFAULT`
     - `fn validate(&self) -> Result<(), CryptoError>` — enforces the floor and ceiling.
-    - `insecure_for_tests()` — `test-util` only.
+    - `pub const MINIMUM: KdfParams` (the floor), used by tests; `pub const MAXIMUM`.
   - `pub struct Salt(pub [u8; 16])` with `Salt::random()`.
   - `pub struct SecretKey` — zeroizing, 16 bytes.
     - `SecretKey::generate()`
@@ -150,7 +150,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - `pub struct DerivedKeys { pub kek: Key32, pub auth_key: Key32 }`
   - `pub fn derive(password: &SecretString, salt: &Salt, sk: &SecretKey, params: &KdfParams) -> Result<DerivedKeys, CryptoError>`
     - Validates params first, then NFC-normalizes the password, then runs Argon2id and the HKDF split.
-- **Secret Key display format:** `M1-` + Crockford base32 of the 16 bytes (26 characters, grouped 6-5-5-5-5 with `-`) + `-` + 2 checksum characters. The checksum is the first 10 bits of `SHA-256("maurus/secret-key/v1" || bytes)`, encoded as 2 Crockford characters.
+- **Secret Key display format:** `M1-` + Crockford base32 of the 16 bytes (26 characters, grouped 6-5-5-5-5 with `-`) + `-` + 2 checksum characters. The checksum is `N mod 1021` (N = the 16 bytes as a big-endian u128), encoded as 2 Crockford characters. 1021 is prime, so every single-character typo and every adjacent transposition is detected (Task 3 review ruling). Non-zero padding bits are rejected.
   - `parse` is case-insensitive.
   - It maps `I`/`L` → `1` and `O` → `0`, and ignores the dashes.
   - It rejects a wrong prefix, a wrong length or a checksum mismatch.
@@ -415,7 +415,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 
   Any failure returns `CoreError::Integrity(..)`.
 
-- [ ] **Step 1: Write the failing tests** in `tests/session.rs`, using `KdfParams::insecure_for_tests()` and a `tempfile` dir:
+- [ ] **Step 1: Write the failing tests** in `tests/session.rs`, using `KdfParams::MINIMUM` and a `tempfile` dir:
   - `init_then_unlock`
   - `init_creates_personal_vault`
   - `unlock_wrong_password_and_wrong_secret_key_same_error` — both give `CoreError::Crypto` with identical `Display`.
@@ -510,7 +510,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 
 **Files:**
 - Create: `crates/mpass/src/{cli.rs,commands/{mod.rs,init.rs,vault.rs,item.rs,gen.rs,totp.rs}}`
-- Test: `crates/mpass/tests/e2e.rs` (uses `expectrl` to drive a real PTY; `MPASS_DATA_DIR` points at a tempdir; built with `--features test-util` so `MPASS_TEST_FAST_KDF=1` selects the insecure params)
+- Test: `crates/mpass/tests/e2e.rs` (uses `expectrl` to drive a real PTY; `MPASS_DATA_DIR` points at a tempdir; `init` uses the normal DEFAULT params — fast enough because argon2 is optimized in dev builds; there is no fast-KDF switch)
 
 **Interfaces:**
 - Consumes: `Session` (Task 9), generators (Task 10), prompts (Task 11).
