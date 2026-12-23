@@ -295,6 +295,35 @@ impl Store {
         tx.0.commit().map_err(db_error)?;
         Ok(value)
     }
+
+    /// Copies everything in the write-ahead log into the database file and
+    /// truncates the log to zero bytes, so old pages (such as superseded
+    /// sealed keys) do not linger in it.
+    ///
+    /// # Errors
+    /// [`CoreError::Busy`] if another connection kept the checkpoint from
+    /// completing; [`CoreError::Io`] if it fails.
+    pub fn checkpoint(&mut self) -> Result<(), CoreError> {
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .map_err(db_error)?;
+        if busy != 0 {
+            return Err(CoreError::Busy);
+        }
+        Ok(())
+    }
+
+    /// Checkpoints ([`Store::checkpoint`]) and closes the database. With no
+    /// other connection open, SQLite then removes the write-ahead log, so the
+    /// database file alone holds every committed change.
+    ///
+    /// # Errors
+    /// As [`Store::checkpoint`], or [`CoreError::Io`] if closing fails.
+    pub fn close(mut self) -> Result<(), CoreError> {
+        self.checkpoint()?;
+        self.conn.close().map_err(|(_, error)| db_error(error))
+    }
 }
 
 /// The rows of the database, inside a transaction of [`Store::tx`].
@@ -406,6 +435,23 @@ impl Tx<'_> {
             [],
             vault_row,
         )
+    }
+
+    /// Whether the log, heads, key wraps or items mention a vault that has no
+    /// row in `vaults`. Deleting a vault keeps its row, so that never happens
+    /// in an intact database.
+    pub fn has_rows_without_vault(&self) -> Result<bool, CoreError> {
+        let found: Option<bool> = self.get(
+            "SELECT EXISTS (
+                 SELECT vault_id FROM vault_log
+                 UNION SELECT vault_id FROM vault_heads
+                 UNION SELECT vault_id FROM vault_key_wraps
+                 UNION SELECT vault_id FROM items
+                 EXCEPT SELECT id FROM vaults)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(found.unwrap_or(false))
     }
 
     /// Marks a vault deleted. Nothing is removed, and its items are not touched.
@@ -1342,5 +1388,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!((count, min, max), (100, 0, 99));
+    }
+
+    fn wal_len(path: &Path) -> u64 {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        fs::metadata(PathBuf::from(wal)).map_or(0, |meta| meta.len())
+    }
+
+    #[test]
+    fn checkpoint_truncates_the_wal() {
+        let (_tmp, path) = temp_db();
+        let mut store = Store::create(&path).unwrap();
+        store.tx(|tx| tx.put_vault(&vault(Id([1; 16])))).unwrap();
+        assert!(wal_len(&path) > 0);
+        store.checkpoint().unwrap();
+        assert_eq!(wal_len(&path), 0);
+        // The data is in the main file now.
+        assert!(store.tx(|tx| tx.get_vault(Id([1; 16]))).unwrap().is_some());
+    }
+
+    #[test]
+    fn close_folds_the_wal_into_the_file() {
+        let (tmp, path) = temp_db();
+        let mut store = Store::create(&path).unwrap();
+        store.tx(|tx| tx.put_vault(&vault(Id([1; 16])))).unwrap();
+        store.close().unwrap();
+        for suffix in ["-wal", "-shm"] {
+            assert!(!tmp.path().join(format!("vault.db{suffix}")).exists());
+        }
+        // A copy of the main file alone holds everything.
+        let copy = tmp.path().join("copy.db");
+        fs::copy(&path, &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut copy = Store::open(&copy).unwrap();
+        assert!(copy.tx(|tx| tx.get_vault(Id([1; 16]))).unwrap().is_some());
     }
 }

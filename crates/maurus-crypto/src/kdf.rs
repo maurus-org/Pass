@@ -69,6 +69,18 @@ impl KdfParams {
             Err(CryptoError::InvalidParams)
         }
     }
+
+    /// Each field raised to at least the one in `other`: the field-wise
+    /// maximum. Stored parameters can only be raised (spec §7.1), so a
+    /// password change uses `stored.raised_to(&KdfParams::DEFAULT)`.
+    #[must_use]
+    pub fn raised_to(&self, other: &KdfParams) -> KdfParams {
+        KdfParams {
+            m_kib: self.m_kib.max(other.m_kib),
+            t: self.t.max(other.t),
+            p: self.p.max(other.p),
+        }
+    }
 }
 
 /// A per-account random salt for Argon2id. Not secret.
@@ -215,6 +227,31 @@ mod tests {
     }
 
     fn assert_zod<T: Zeroize + ZeroizeOnDrop>() {}
+
+    #[test]
+    fn raised_to_takes_the_larger_of_each_field() {
+        let weak = KdfParams {
+            m_kib: 64 * 1024,
+            t: 5,
+            p: 1,
+        };
+        assert_eq!(
+            weak.raised_to(&KdfParams::DEFAULT),
+            KdfParams {
+                m_kib: 256 * 1024,
+                t: 5,
+                p: 4
+            }
+        );
+        assert_eq!(
+            KdfParams::MAXIMUM.raised_to(&KdfParams::DEFAULT),
+            KdfParams::MAXIMUM
+        );
+        assert_eq!(
+            KdfParams::MINIMUM.raised_to(&KdfParams::MINIMUM),
+            KdfParams::MINIMUM
+        );
+    }
 
     #[test]
     fn derived_keys_are_zeroize_on_drop() {

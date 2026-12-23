@@ -76,6 +76,10 @@ does not provide these protections yet.
   the database's write-ahead log or in freed disk blocks. They remain protected
   by the old password and the Secret Key.
 - The data directory checks look at owners and mode bits, not POSIX ACLs.
+- Someone able to edit the whole database can remove a vault completely (all its
+  rows in every table) or restore an older copy of the file. The newest log head
+  is stored in the same file and is not authenticated, so single-device Phase 1
+  cannot detect that. Editing or removing only some of the rows is detected.
 
 - Memory wiping is best-effort. Some upstream crates leave transient stack
   copies that we cannot wipe, for example the per-nonce HChaCha20 subkey in

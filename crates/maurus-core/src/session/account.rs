@@ -1,0 +1,868 @@
+//! The account: `init`, `unlock`, the Secret Key file and password changes.
+
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use maurus_crypto::{AccountKeys, KdfParams, PublicIdentity, Salt, SecretKey, derive};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::io::Errno;
+use secrecy::{ExposeSecret, SecretString};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+use super::vaults::{DEFAULT_VAULT, create_vault_in};
+use super::{KeyCache, Me, Session};
+use crate::datadir::check_private_file;
+use crate::store::io_error;
+use crate::{AccountRow, CoreError, DataDir, Id, Store};
+
+/// Unlock found a database without an account.
+const INCOMPLETE: CoreError = CoreError::Integrity(
+    "incomplete initialization: delete vault.db in the data directory and run mpass init",
+);
+/// `init` builds the database under this and a random id.
+const TEMP_PREFIX: &str = "vault.db.init-";
+/// The files SQLite may keep next to a database.
+const SIDE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+/// The longest `secret-key` file read. The display form is 36 characters.
+const MAX_SECRET_KEY_FILE: u64 = 128;
+
+/// Steps of `init`; tests inject a failure after each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitStage {
+    StoreCreated,
+    AccountStored,
+    VaultCreated,
+    StoreClosed,
+    SecretKeyWritten,
+    SecretKeySynced,
+    Renamed,
+    RenameSynced,
+    PermissionsChecked,
+    Reopened,
+}
+
+/// What tests do to a running `init`, and what they see of it.
+#[cfg(test)]
+#[derive(Default)]
+struct Hooks {
+    fail_at: Option<InitStage>,
+    /// Writes a private file there after the stage, as another process might.
+    plant_at: Option<(InitStage, PathBuf)>,
+    /// For each `sync_dir`: whether `secret-key` and `vault.db` existed.
+    syncs: Vec<(bool, bool)>,
+    /// Runs once in `change_password`, after the key derivation and before
+    /// the transaction that stores the result.
+    before_password_commit: Option<Box<dyn FnOnce()>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static HOOKS: std::cell::RefCell<Hooks> = std::cell::RefCell::default();
+}
+
+/// Fails at `stage` when a test asked for it; a no-op otherwise.
+#[cfg_attr(
+    not(test),
+    expect(clippy::unnecessary_wraps, reason = "a no-op outside tests")
+)]
+fn fault(stage: InitStage) -> Result<(), CoreError> {
+    #[cfg(test)]
+    HOOKS.with_borrow(|hooks| {
+        if let Some((at, path)) = &hooks.plant_at
+            && *at == stage
+        {
+            tests::write_private(path, b"planted");
+        }
+        if hooks.fail_at == Some(stage) {
+            return Err(CoreError::Io("injected failure".to_owned()));
+        }
+        Ok(())
+    })?;
+    let _ = stage;
+    Ok(())
+}
+
+/// The outcome of [`Session::change_password`]: the new password is in effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "warn the user if the write-ahead log could not be truncated"]
+pub struct PasswordChanged {
+    /// Whether the write-ahead log was truncated. If not, because another
+    /// connection was reading, it may still hold the account keys sealed under
+    /// the old password until a later change truncates it.
+    pub wal_truncated: bool,
+}
+
+impl Session {
+    /// Creates the data directory, a new account and its `Personal` vault.
+    ///
+    /// The database is built under a temporary name in the data directory and
+    /// closed. Then the Secret Key is written to `secret-key` (mode 0600,
+    /// never over an existing file) as its display form and a newline and
+    /// flushed to disk, and only then is the database renamed to `vault.db`
+    /// (never over an existing file). So a `vault.db` always has its Secret
+    /// Key, even after a crash. On any failure, everything this call created
+    /// is removed.
+    ///
+    /// A crash can leave `vault.db.init-*` files. A later `init` removes them,
+    /// but only if there is neither a `vault.db` nor a `secret-key`. A lock on
+    /// the directory keeps it from removing those of an `init` still running.
+    ///
+    /// Returns the open session and the Secret Key, for the emergency kit.
+    ///
+    /// # Errors
+    /// [`CoreError::InvalidInput`] for an empty password or parameters out of
+    /// range; [`CoreError::Io`] if `vault.db` or `secret-key` already exists
+    /// (with a recovery hint when they are left from an incomplete
+    /// initialization) or the directory is not secure; [`CoreError::Busy`] if
+    /// another `init` is running in the directory; other errors of the steps
+    /// above.
+    pub fn init(
+        dir: &DataDir,
+        password: &SecretString,
+        params: KdfParams,
+    ) -> Result<(Session, SecretKey), CoreError> {
+        params
+            .validate()
+            .map_err(|_| CoreError::InvalidInput("invalid key derivation parameters"))?;
+        if password.expose_secret().is_empty() {
+            return Err(CoreError::InvalidInput("the master password is empty"));
+        }
+        let mut dir = dir.clone();
+        dir.create_secure()?;
+        let db_path = dir.db_path();
+        let sk_path = dir.secret_key_path();
+        // Held until this function returns.
+        let _lock = lock_dir(&dir.root)?;
+        refuse_existing(&db_path, &sk_path)?;
+        remove_stale(&dir.root);
+
+        let secret_key = SecretKey::generate();
+        let salt = Salt::random();
+        let derived = derive(password, &salt, &secret_key, &params)?;
+        let keys = AccountKeys::generate();
+        let public = keys.public();
+        let account_id = Id::random();
+        let account = AccountRow {
+            id: account_id,
+            kdf: params,
+            salt: salt.0,
+            sealed_keys: keys.seal(&derived.kek, &account_id.0),
+            x25519_pub: public.x25519,
+            ed25519_pub: public.ed25519,
+        };
+        drop(derived);
+
+        let temp_path = dir.root.join(format!("{TEMP_PREFIX}{}", Id::random()));
+        let mut created = Created::default();
+        let me = Me {
+            id: account_id,
+            keys: &keys,
+            public: &public,
+        };
+        let built = build(
+            &me,
+            &account,
+            &secret_key,
+            &temp_path,
+            &mut dir,
+            &mut created,
+        );
+        let store = match built {
+            Ok(store) => store,
+            Err(error) => {
+                created.undo(&temp_path, &db_path, &sk_path);
+                return Err(error);
+            }
+        };
+        let session = Session {
+            dir,
+            account_id,
+            keys,
+            public,
+            secret_key_hash: hash_secret_key(&secret_key),
+            store,
+            vault_keys: KeyCache::default(),
+        };
+        Ok((session, secret_key))
+    }
+
+    /// Opens the account in `dir` with the master password and the Secret Key
+    /// in its `secret-key` file.
+    ///
+    /// Checks the directory's permissions, reads the account, reads and
+    /// parses the Secret Key (surrounding whitespace ignored), derives the
+    /// keys, unseals the private keys and checks that they match the stored
+    /// public keys.
+    ///
+    /// # Errors
+    /// [`CoreError::Crypto`], always with the same message, for a wrong
+    /// password and for a missing, unreadable, malformed or wrong Secret Key,
+    /// or private keys that do not match the stored public keys;
+    /// [`CoreError::Integrity`] for a database without an account (an
+    /// incomplete initialization) or stored parameters out of range;
+    /// [`CoreError::NotFound`] if there is no data directory or database;
+    /// [`CoreError::Io`] for insecure permissions.
+    pub fn unlock(dir: &DataDir, password: &SecretString) -> Result<Session, CoreError> {
+        let mut dir = dir.clone();
+        dir.check_permissions()?;
+        let mut store = Store::open(&dir.db_path())?;
+        let account = store.tx(|tx| tx.get_account())?.ok_or(INCOMPLETE)?;
+        account.kdf.validate().map_err(|_| {
+            CoreError::Integrity("stored key derivation parameters are out of range")
+        })?;
+        let secret_key = read_secret_key(&dir.secret_key_path())?;
+        let keys = open_account(&account, password, &secret_key)?;
+        let public = keys.public();
+        Ok(Session {
+            dir,
+            account_id: account.id,
+            keys,
+            public,
+            secret_key_hash: hash_secret_key(&secret_key),
+            store,
+            vault_keys: KeyCache::default(),
+        })
+    }
+
+    /// Reads the Secret Key from the `secret-key` file again, for the
+    /// emergency kit.
+    ///
+    /// # Errors
+    /// [`CoreError::Crypto`] if the file is missing, unreadable or malformed;
+    /// [`CoreError::Integrity`] if it holds a different key than at unlock.
+    pub fn secret_key(&self) -> Result<SecretKey, CoreError> {
+        let secret_key = read_secret_key(&self.dir.secret_key_path())?;
+        if !bool::from(hash_secret_key(&secret_key).ct_eq(&*self.secret_key_hash)) {
+            return Err(CoreError::Integrity(
+                "the secret-key file changed since unlock",
+            ));
+        }
+        Ok(secret_key)
+    }
+
+    /// Changes the master password.
+    ///
+    /// `old` is verified again by deriving and unsealing. The private keys are
+    /// then sealed under a key derived from `new` with a fresh salt and the
+    /// stored parameters raised to at least [`KdfParams::DEFAULT`] (they can
+    /// only be raised), in one transaction.
+    ///
+    /// `Ok` means the new password is in effect, and an `Err` that nothing
+    /// changed and the old one still is. (If the disk itself fails during the
+    /// commit, no program can tell which; keep both passwords then.)
+    ///
+    /// After the commit the write-ahead log is truncated, so the keys sealed
+    /// under the old password do not linger in it. If another connection
+    /// prevents that, the result is still `Ok`, with
+    /// [`PasswordChanged::wal_truncated`] false.
+    ///
+    /// # Errors
+    /// [`CoreError::Crypto`] if `old` is wrong or the Secret Key file cannot
+    /// be read; [`CoreError::InvalidInput`] if `new` is empty;
+    /// [`CoreError::Integrity`] if the `secret-key` file or the account
+    /// changed since unlock; [`CoreError::Busy`] if another process keeps the
+    /// database locked; [`CoreError::Io`] if the database cannot be read or
+    /// written, which during the commit leaves the outcome unknown (see
+    /// above).
+    pub fn change_password(
+        &mut self,
+        old: &SecretString,
+        new: &SecretString,
+    ) -> Result<PasswordChanged, CoreError> {
+        if new.expose_secret().is_empty() {
+            return Err(CoreError::InvalidInput("the master password is empty"));
+        }
+        let secret_key = self.secret_key()?;
+        let account = self.store.tx(|tx| tx.get_account())?.ok_or(INCOMPLETE)?;
+        if account.id != self.account_id {
+            return Err(CoreError::Integrity("the account changed since unlock"));
+        }
+        let checked = open_account(&account, old, &secret_key)?;
+        if checked.public() != self.public {
+            return Err(CoreError::Crypto);
+        }
+        drop(checked);
+
+        let params = account.kdf.raised_to(&KdfParams::DEFAULT);
+        let salt = Salt::random();
+        let derived = derive(new, &salt, &secret_key, &params)?;
+        let updated = AccountRow {
+            kdf: params,
+            salt: salt.0,
+            sealed_keys: self.keys.seal(&derived.kek, &account.id.0),
+            ..account.clone()
+        };
+        drop(derived);
+        #[cfg(test)]
+        if let Some(hook) = HOOKS.with_borrow_mut(|hooks| hooks.before_password_commit.take()) {
+            hook();
+        }
+        self.store.tx(|tx| {
+            if tx.get_account()?.as_ref() != Some(&account) {
+                return Err(CoreError::Integrity(
+                    "the account changed during the password change",
+                ));
+            }
+            tx.put_account(&updated)
+        })?;
+        Ok(PasswordChanged {
+            wal_truncated: self.truncate_wal(),
+        })
+    }
+}
+
+/// Derives the keys and unseals the account. Every failure is the same
+/// [`CoreError::Crypto`].
+fn open_account(
+    account: &AccountRow,
+    password: &SecretString,
+    secret_key: &SecretKey,
+) -> Result<AccountKeys, CoreError> {
+    let derived = derive(password, &Salt(account.salt), secret_key, &account.kdf)
+        .map_err(|_| CoreError::Crypto)?;
+    let keys = AccountKeys::unseal(&derived.kek, &account.id.0, &account.sealed_keys)
+        .map_err(|_| CoreError::Crypto)?;
+    let stored = PublicIdentity {
+        x25519: account.x25519_pub,
+        ed25519: account.ed25519_pub,
+    };
+    // Fail closed: keys that do not match the stored identity are refused.
+    if keys.public() != stored {
+        return Err(CoreError::Crypto);
+    }
+    Ok(keys)
+}
+
+/// Reads and parses the `secret-key` file. Every failure is
+/// [`CoreError::Crypto`], the same as a wrong password.
+fn read_secret_key(path: &Path) -> Result<SecretKey, CoreError> {
+    let read = || -> Option<SecretKey> {
+        let file = File::open(path).ok()?;
+        // The opened file itself: regular, private, one link.
+        let meta = file.metadata().ok()?;
+        check_private_file(path, &meta, rustix::process::geteuid().as_raw()).ok()?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(
+            usize::try_from(MAX_SECRET_KEY_FILE + 1).ok()?,
+        ));
+        file.take(MAX_SECRET_KEY_FILE + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_SECRET_KEY_FILE {
+            return None;
+        }
+        let text = std::str::from_utf8(&bytes).ok()?;
+        SecretKey::parse(text.trim()).ok()
+    };
+    read().ok_or(CoreError::Crypto)
+}
+
+fn hash_secret_key(secret_key: &SecretKey) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(Sha256::digest(secret_key.to_display().as_bytes()).into())
+}
+
+/// Takes an exclusive lock on the data directory, released on drop.
+fn lock_dir(root: &Path) -> Result<File, CoreError> {
+    let dir = File::open(root).map_err(|error| io_error(&error, root))?;
+    match dir.try_lock() {
+        Ok(()) => Ok(dir),
+        Err(TryLockError::WouldBlock) => Err(CoreError::Busy),
+        Err(TryLockError::Error(error)) => Err(io_error(&error, root)),
+    }
+}
+
+/// Whether anything, a dangling symlink included, is at `path`.
+fn exists(path: &Path) -> Result<bool, CoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(&error, path)),
+    }
+}
+
+/// Refuses to initialize over an existing database, its journal files or a
+/// Secret Key file. Removes nothing.
+fn refuse_existing(db_path: &Path, sk_path: &Path) -> Result<(), CoreError> {
+    if exists(db_path)? {
+        let has_account = Store::open(db_path)
+            .and_then(|mut store| store.tx(|tx| tx.get_account()))
+            .map(|account| account.is_some());
+        return Err(CoreError::Io(if has_account == Ok(false) {
+            format!(
+                "{} is left from an incomplete initialization: \
+                 delete it and run mpass init again",
+                db_path.display()
+            )
+        } else {
+            format!("{} already exists", db_path.display())
+        }));
+    }
+    // They may hold changes of a database that was moved away, and SQLite
+    // would replay them into a new one of the same name.
+    for suffix in SIDE_SUFFIXES {
+        let side = with_suffix(db_path, suffix);
+        if exists(&side)? {
+            return Err(CoreError::Io(format!(
+                "{} exists but there is no vault.db: move it away",
+                side.display()
+            )));
+        }
+    }
+    if exists(sk_path)? {
+        return Err(CoreError::Io(format!(
+            "{} already exists but there is no vault.db; if it is left from an \
+             incomplete initialization, move it away and run mpass init again",
+            sk_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Removes the temporary databases of crashed `init` runs, best effort. Call
+/// with the directory locked and after [`refuse_existing`].
+///
+/// Only files that are certainly ours are touched: the exact name `init`
+/// gives, a regular file of this user with one link and mode 0600.
+fn remove_stale(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ours = entry.file_name().to_str().is_some_and(is_temp_name)
+            && fs::symlink_metadata(&path).is_ok_and(|meta| {
+                meta.mode() & 0o7777 == 0o600 && check_private_file(&path, &meta, euid).is_ok()
+            });
+        if ours {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// `vault.db.init-` and an id, then nothing or a SQLite side file suffix.
+fn is_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(TEMP_PREFIX) else {
+        return false;
+    };
+    let id = SIDE_SUFFIXES
+        .iter()
+        .find_map(|suffix| rest.strip_suffix(suffix))
+        .unwrap_or(rest);
+    Id::parse_hex(id).is_ok_and(|parsed| parsed.to_string() == id)
+}
+
+/// Device and inode: which file it is, whatever its name.
+type FileId = (u64, u64);
+
+fn file_id(meta: &Metadata) -> FileId {
+    (meta.dev(), meta.ino())
+}
+
+/// Removes `path` if it still is the file `id`. Returns whether it was.
+fn remove_own(path: &Path, id: Option<FileId>) -> bool {
+    let own = id.is_some() && fs::symlink_metadata(path).ok().as_ref().map(file_id) == id;
+    if own {
+        let _ = fs::remove_file(path);
+    }
+    own
+}
+
+/// The files `init` has created so far, to undo on failure.
+#[derive(Default)]
+struct Created {
+    secret_key: Option<FileId>,
+    db: Option<FileId>,
+}
+
+impl Created {
+    /// Removes what was created, best effort: the first error is the one
+    /// reported. `vault.db` and `secret-key` are removed only if they are the
+    /// very files this `init` made.
+    fn undo(&self, temp_path: &Path, db_path: &Path, sk_path: &Path) {
+        // The database goes first: should this be cut short too, it never
+        // stays behind without its Secret Key. It must also be identified
+        // while the temporary file still holds its inode, which an unrelated
+        // `vault.db` could otherwise be given.
+        if remove_own(db_path, self.db) {
+            for suffix in SIDE_SUFFIXES {
+                let _ = fs::remove_file(with_suffix(db_path, suffix));
+            }
+            if let Some(root) = db_path.parent() {
+                let _ = sync_dir(root);
+            }
+        }
+        let _ = fs::remove_file(temp_path);
+        for suffix in SIDE_SUFFIXES {
+            let _ = fs::remove_file(with_suffix(temp_path, suffix));
+        }
+        remove_own(sk_path, self.secret_key);
+    }
+}
+
+/// The steps of `init` that create files. Returns the finished database, open
+/// under its final name.
+fn build(
+    me: &Me<'_>,
+    account: &AccountRow,
+    secret_key: &SecretKey,
+    temp_path: &Path,
+    dir: &mut DataDir,
+    created: &mut Created,
+) -> Result<Store, CoreError> {
+    let mut store = Store::create(temp_path)?;
+    fault(InitStage::StoreCreated)?;
+    store.tx(|tx| tx.put_account(account))?;
+    fault(InitStage::AccountStored)?;
+    create_vault_in(&mut store, me, &mut KeyCache::default(), DEFAULT_VAULT)?;
+    fault(InitStage::VaultCreated)?;
+    store.close()?;
+    // Everything must be in the main file now: only it gets the final name.
+    for suffix in ["-wal", "-shm"] {
+        let side = with_suffix(temp_path, suffix);
+        match fs::symlink_metadata(&side) {
+            Ok(meta) if suffix == "-wal" && meta.len() > 0 => {
+                return Err(CoreError::Io(format!(
+                    "{} was not checkpointed",
+                    side.display()
+                )));
+            }
+            Ok(_) => fs::remove_file(&side).map_err(|error| io_error(&error, &side))?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&error, &side)),
+        }
+    }
+    fault(InitStage::StoreClosed)?;
+
+    created.secret_key = Some(write_secret_key(&dir.secret_key_path(), secret_key)?);
+    fault(InitStage::SecretKeyWritten)?;
+    // On disk before `vault.db` appears: a database without its Secret Key
+    // could never be unlocked.
+    sync_dir(&dir.root)?;
+    fault(InitStage::SecretKeySynced)?;
+
+    let meta = fs::symlink_metadata(temp_path).map_err(|error| io_error(&error, temp_path))?;
+    created.db = Some(file_id(&meta));
+    rename_new(temp_path, &dir.db_path())?;
+    fault(InitStage::Renamed)?;
+    sync_dir(&dir.root)?;
+    fault(InitStage::RenameSynced)?;
+    dir.check_permissions()?;
+    fault(InitStage::PermissionsChecked)?;
+    let store = Store::open(&dir.db_path())?;
+    fault(InitStage::Reopened)?;
+    Ok(store)
+}
+
+/// Renames `from` to `to` in one step, failing if `to` exists.
+fn rename_new(from: &Path, to: &Path) -> Result<(), CoreError> {
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(|error| match error {
+        Errno::INVAL | Errno::NOSYS | Errno::NOTSUP => CoreError::Io(format!(
+            "the file system of {} cannot rename without overwriting: \
+             use another data directory",
+            to.display()
+        )),
+        error => io_error(&error.into(), to),
+    })
+}
+
+/// Writes the Secret Key's display form and a newline to a new file with mode
+/// 0600, and flushes it to disk. Returns which file it made.
+fn write_secret_key(path: &Path, secret_key: &SecretKey) -> Result<FileId, CoreError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| io_error(&error, path))?;
+    let written = (|| {
+        // The umask can only remove bits; this makes the mode exact.
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        let mut text = Zeroizing::new(String::with_capacity(40));
+        text.push_str(&secret_key.to_display());
+        text.push('\n');
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        file.metadata()
+    })();
+    match written {
+        Ok(meta) => Ok(file_id(&meta)),
+        Err(error) => {
+            // `create_new` made this file, so it is ours to remove.
+            let _ = fs::remove_file(path);
+            Err(io_error(&error, path))
+        }
+    }
+}
+
+/// Flushes the directory entries (the new names) to disk.
+fn sync_dir(dir: &Path) -> Result<(), CoreError> {
+    #[cfg(test)]
+    HOOKS.with_borrow_mut(|hooks| {
+        let there = |name| dir.join(name).exists();
+        hooks.syncs.push((there("secret-key"), there("vault.db")));
+    });
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| io_error(&error, dir))
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    pub(super) fn write_private(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn pw(s: &str) -> SecretString {
+        SecretString::from(s.to_owned())
+    }
+
+    /// An existing, empty data directory.
+    fn data_dir() -> (tempfile::TempDir, DataDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dir = DataDir {
+            root: tmp.path().join("data"),
+        };
+        dir.create_secure().unwrap();
+        (tmp, dir)
+    }
+
+    fn init(dir: &DataDir) -> Result<Session, CoreError> {
+        Session::init(dir, &pw("password"), KdfParams::MINIMUM).map(|(session, _)| session)
+    }
+
+    fn init_with(dir: &DataDir, hooks: Hooks) -> Result<Session, CoreError> {
+        HOOKS.set(hooks);
+        let result = init(dir);
+        HOOKS.with_borrow_mut(|hooks| {
+            hooks.fail_at = None;
+            hooks.plant_at = None;
+        });
+        result
+    }
+
+    fn names(dir: &DataDir) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(&dir.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn init_failure_leaves_no_vault_db() {
+        for stage in [
+            InitStage::StoreCreated,
+            InitStage::AccountStored,
+            InitStage::VaultCreated,
+            InitStage::StoreClosed,
+            InitStage::SecretKeyWritten,
+            InitStage::SecretKeySynced,
+            InitStage::Renamed,
+            InitStage::RenameSynced,
+            InitStage::PermissionsChecked,
+            InitStage::Reopened,
+        ] {
+            let (_tmp, dir) = data_dir();
+            let failed = init_with(
+                &dir,
+                Hooks {
+                    fail_at: Some(stage),
+                    ..Hooks::default()
+                },
+            );
+            assert_eq!(
+                failed.err(),
+                Some(CoreError::Io("injected failure".to_owned())),
+                "{stage:?}"
+            );
+            assert!(names(&dir).is_empty(), "{stage:?} left {:?}", names(&dir));
+
+            // And a later init succeeds.
+            let id = init(&dir).unwrap().account_id;
+            let session = Session::unlock(&dir, &pw("password")).unwrap();
+            assert_eq!(session.account_id, id);
+        }
+    }
+
+    #[test]
+    fn init_never_touches_files_that_appear_meanwhile() {
+        // Someone else's file takes the name just before init uses it.
+        for (stage, name) in [
+            (InitStage::StoreClosed, "secret-key"),
+            (InitStage::SecretKeySynced, "vault.db"),
+        ] {
+            let (_tmp, dir) = data_dir();
+            let path = dir.root.join(name);
+            let hooks = Hooks {
+                plant_at: Some((stage, path.clone())),
+                ..Hooks::default()
+            };
+            let failed = init_with(&dir, hooks);
+            assert!(matches!(failed, Err(CoreError::Io(_))), "{name}");
+            assert_eq!(fs::read(&path).unwrap(), b"planted");
+            assert_eq!(names(&dir), [name]);
+        }
+    }
+
+    #[test]
+    fn undo_spares_files_that_replaced_ours() {
+        let (_tmp, dir) = data_dir();
+        let (db, sk) = (dir.db_path(), dir.secret_key_path());
+        let ids = [&db, &sk].map(|path| {
+            write_private(path, b"ours");
+            Some(file_id(&fs::symlink_metadata(path).unwrap()))
+        });
+        let created = Created {
+            db: ids[0],
+            secret_key: ids[1],
+        };
+        // Made before ours are gone, so that no inode is reused.
+        for path in [&db, &sk] {
+            let other = with_suffix(path, ".new");
+            write_private(&other, b"theirs");
+            fs::rename(&other, path).unwrap();
+        }
+        created.undo(&dir.root.join("none"), &db, &sk);
+        assert_eq!(fs::read(&db).unwrap(), b"theirs");
+        assert_eq!(fs::read(&sk).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn secret_key_is_flushed_before_the_database_appears() {
+        let (_tmp, dir) = data_dir();
+        init_with(&dir, Hooks::default()).unwrap();
+        let syncs = HOOKS.with_borrow(|hooks| hooks.syncs.clone());
+        assert_eq!(syncs, [(true, false), (true, true)]);
+    }
+
+    fn temp_name(id: u8) -> String {
+        format!("{TEMP_PREFIX}{}", Id([id; 16]))
+    }
+
+    #[test]
+    fn init_removes_only_its_own_stale_files() {
+        let (_tmp, dir) = data_dir();
+        let at = |name: &str| dir.root.join(name);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            write_private(&at(&(temp_name(1) + suffix)), b"stale");
+        }
+
+        // Not provably ours, each for one reason.
+        let open = temp_name(2);
+        write_private(&at(&open), b"mode");
+        fs::set_permissions(at(&open), fs::Permissions::from_mode(0o644)).unwrap();
+        let odd = temp_name(3);
+        write_private(&at(&odd), b"mode");
+        fs::set_permissions(at(&odd), fs::Permissions::from_mode(0o700)).unwrap();
+        let link = temp_name(4);
+        symlink(at("target"), at(&link)).unwrap();
+        write_private(&at("target"), b"target");
+        let folder = temp_name(5);
+        fs::create_dir(at(&folder)).unwrap();
+        let linked = temp_name(6);
+        write_private(&at(&linked), b"two names");
+        fs::hard_link(at(&linked), at("other-name")).unwrap();
+        let named = format!("{TEMP_PREFIX}backup");
+        write_private(&at(&named), b"name");
+        let upper = format!("{TEMP_PREFIX}{}", "AB".repeat(16));
+        write_private(&at(&upper), b"name");
+
+        drop(init(&dir).unwrap());
+        let mut expected = vec![
+            open,
+            odd,
+            link,
+            folder,
+            linked,
+            named,
+            upper,
+            "target".into(),
+            "other-name".into(),
+            "secret-key".into(),
+            "vault.db".into(),
+        ];
+        expected.sort();
+        assert_eq!(names(&dir), expected);
+    }
+
+    #[test]
+    fn refused_init_removes_nothing() {
+        // An existing vault, one whose database was moved away, and one whose
+        // journal stayed behind.
+        for removed in [&[][..], &["vault.db"], &["vault.db", "secret-key"]] {
+            let (_tmp, dir) = data_dir();
+            drop(init(&dir).unwrap());
+            for name in removed {
+                fs::remove_file(dir.root.join(name)).unwrap();
+            }
+            if removed.len() == 2 {
+                write_private(&dir.root.join("vault.db-wal"), b"changes");
+            }
+            write_private(&dir.root.join(temp_name(1)), b"stale");
+            let contents = || -> Vec<_> {
+                names(&dir)
+                    .into_iter()
+                    .map(|name| (fs::read(dir.root.join(&name)).unwrap(), name))
+                    .collect()
+            };
+            let before = contents();
+            assert!(matches!(init(&dir), Err(CoreError::Io(_))), "{removed:?}");
+            assert_eq!(contents(), before, "{removed:?}");
+        }
+    }
+
+    #[test]
+    fn concurrent_init_is_busy_and_removes_nothing() {
+        let (_tmp, dir) = data_dir();
+        let running = temp_name(1);
+        write_private(&dir.root.join(&running), b"in use");
+        let lock = lock_dir(&dir.root).unwrap();
+        assert_eq!(init(&dir).err(), Some(CoreError::Busy));
+        assert_eq!(names(&dir), [running]);
+        drop(lock);
+        init(&dir).unwrap();
+    }
+
+    #[test]
+    fn change_password_fails_unchanged_if_locked_before_the_commit() {
+        let (_tmp, dir) = data_dir();
+        let mut session = init(&dir).unwrap();
+
+        // Another writer takes the lock while the new key is being derived.
+        let lock = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (held, path) = (lock.clone(), dir.db_path());
+        HOOKS.with_borrow_mut(|hooks| {
+            hooks.before_password_commit = Some(Box::new(move || {
+                let other = rusqlite::Connection::open(path).unwrap();
+                other.execute_batch("BEGIN IMMEDIATE").unwrap();
+                *held.borrow_mut() = Some(other);
+            }));
+        });
+        let result = session.change_password(&pw("password"), &pw("new password"));
+        assert!(lock.borrow_mut().take().is_some(), "the hook did not run");
+        assert_eq!(result, Err(CoreError::Busy));
+
+        drop(session);
+        Session::unlock(&dir, &pw("password")).unwrap();
+        assert_eq!(
+            Session::unlock(&dir, &pw("new password")).err(),
+            Some(CoreError::Crypto)
+        );
+    }
+}

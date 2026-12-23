@@ -371,6 +371,7 @@ dependencies = [
  "postcard",
  "rusqlite",
  "rustix",
+ "secrecy",
  "serde",
  "sha2",
  "subtle",
