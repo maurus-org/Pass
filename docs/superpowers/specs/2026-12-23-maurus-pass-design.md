@@ -1,7 +1,7 @@
 # Maurus Pass — Design
 
 Date: 2026-12-23
-Status: Draft, awaiting approval
+Status: Approved 2026-12-23
 
 ## 1. Intent
 
@@ -129,8 +129,26 @@ maurus-org/Pass
   hard floor (m ≥ 64 MiB, t ≥ 3) and ceiling (m ≤ 4 GiB, t ≤ 20) are
   enforced on read, so a tampered file can neither downgrade them nor lock
   the app up.
-- **[OPEN — user decision, see §13]** whether a device-held Secret Key is
-  mixed into the derivation.
+- **Secret Key (user decision, 2026-12-23).** Each account also has a random
+  128-bit **Secret Key**, generated at `mpass init` and stored only on the
+  user's devices, never on the server. It is mixed into the derivation:
+  `prk = HKDF-Extract(salt = secret_key, ikm = argon2id_output)`, and `kek`
+  and `auth_key` are expanded from `prk`. Without the Secret Key, a server
+  dump gives an attacker nothing to guess passwords against.
+  - Encoding: a human-copyable form such as `M1-XXXXXX-XXXXX-...` (version
+    prefix plus Crockford base32 with a checksum), so typos are caught.
+  - Device storage: a separate file `secret-key` (mode 0600) next to the
+    database, outside it. Using the OS keyring is a later option.
+  - Emergency kit: `mpass init` shows the Secret Key once, asks the user to
+    re-type part of it to confirm they saved it, and offers a printable kit.
+    `mpass emergency-kit` shows it again after unlock.
+  - Adding a device (Phase 4) requires typing the Secret Key or scanning it
+    from an existing device.
+  - Losing the Secret Key *and* every device means losing the account. That
+    is an accepted cost.
+  - Local threat note: a thief of the whole disk gets the Secret Key file
+    too, so locally the master password (with Argon2) remains the barrier.
+    The Secret Key protects against server-side dumps.
 - The Argon2id output (32 bytes) goes through HKDF-SHA256 into two
   independent keys:
   - `kek`: encrypts the account private keys locally.
@@ -377,13 +395,3 @@ tampered file from bricking the app.
   deterministic for signing; e.g. a fixed-field binary encoding or canonical
   CBOR).
 
-## 13. Open decision
-
-**Device-held Secret Key (1Password-style).** For a second device to sign
-in, the account keys sealed with `kek` have to live on the server. Anyone
-with a server dump can then attack each master password offline, held back
-only by Argon2. Mixing in a random 128-bit Secret Key that is stored only on
-devices, plus a printed "emergency kit", makes such a dump useless. The cost
-is that every new device needs that key, and losing both the key and every
-device means losing the account. This changes §7.1, so it must be decided
-before Phase 1.
