@@ -168,10 +168,27 @@ maurus-org/Pass
   (DHKEM-X25519-HKDF-SHA256, HKDF-SHA256, ChaCha20-Poly1305) to the member's
   X25519 public key. The `info` field binds `vault_id`, `key_version` and
   `member_id`.
-- Every wrapping is signed by the granter's Ed25519 key, over
-  `vault_id | key_version | member_id | grant_level | wrapped_key`. Clients
-  reject unsigned wrappings, or wrappings whose signer did not hold Manage on
-  that vault at that time.
+- Each vault key has a public **commitment**:
+  `HKDF-SHA256(salt = none, ikm = vault_key, info = aad("maurus/vault-key-commit/v1", [vault_id, key_version]))`,
+  32 bytes. It is one-way, so publishing it reveals nothing about the key.
+- Every wrapping is signed by the granter's Ed25519 key with label
+  `maurus/sig/vault-key-grant/v1` over the parts, in order:
+  `vault_id, key_version, member_id, recipient_x25519, grant_level, commitment, wrapped_key`.
+  (Throughout this spec, `|` in a signed or AAD message means the
+  length-prefixed `aad()` encoding, never raw concatenation. Integers are
+  big-endian and fixed-width: `key_version` is a u32 (4 bytes), revisions and
+  sequence numbers are u64 (8 bytes), and `grant_level` is 1 byte.) Clients reject
+  unsigned wrappings, or wrappings whose signer did not hold Manage on that
+  vault at that time.
+- On unwrap, the client recomputes the commitment and compares it, in
+  constant time, with the one in the verified grant. **Clients also require a
+  single commitment per (vault, key_version)**: the vault log records it once,
+  signed by whoever created or rotated the key, and any grant with a different
+  commitment is rejected. Without this rule a Manage holder could hand
+  different members different keys for the same version. Because
+  XChaCha20-Poly1305 does not commit to its key, they could then craft one
+  ciphertext that decrypts differently for each member. (Task 5 security
+  review.)
 
 ### 7.4 Items
 - Each item has its own random 32-byte item key, sealed with the vault key

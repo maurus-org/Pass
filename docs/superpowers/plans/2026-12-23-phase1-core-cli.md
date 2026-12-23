@@ -211,21 +211,32 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 
 **Interfaces:**
 - Produces:
-  - `pub struct VaultKey { pub version: u32, key: Key32 }`
-    - `VaultKey::generate(version)`
-  - `fn wrap_for(&self, vault_id: &[u8; 16], member_id: &[u8; 16], recipient: &PublicIdentity) -> Vec<u8>`
+  *(Updated after the Task 5 review; this is the shipped API.)*
+  - `pub struct VaultKey` — private `vault_id`, `version` and `key`, with getters `pub fn vault_id(&self) -> &[u8; 16]` and `pub fn version(&self) -> u32`.
+    - `VaultKey::generate(vault_id: [u8; 16], version: u32)`
+    - `pub fn commitment(&self) -> [u8; 32]` — spec §7.3.
+  - `pub fn wrap_for(&self, member_id: &[u8; 16], recipient: &PublicIdentity) -> Result<Vec<u8>, CryptoError>`
     - HPKE base mode with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20Poly1305.
-    - `info = aad("maurus/vault-key-wrap/v1", &[vault_id, member_id, &version.to_be_bytes()])`
+    - `info = aad("maurus/vault-key-wrap/v1", &[vault_id, member_id, version_be])`
     - Output: `encapped_key(32) || ciphertext`.
-  - `VaultKey::unwrap(me: &AccountKeys, vault_id, member_id, version: u32, wrapped: &[u8]) -> Result<VaultKey, CryptoError>`
-  - `pub const GRANT_SIG_LABEL: &str = "maurus/sig/vault-key-grant/v1"` and `pub fn grant_sig_parts(vault_id, version_be: &[u8;4], member_id, level: &[u8;1], wrapped: &[u8]) -> [&[u8]; 5]` (or equivalent) — the label and parts the granter passes to `sign`/`verify` (spec §7.3).
-  - `pub struct ItemKey` — wraps a `Key32`.
-  - `pub fn seal_item_key(vk: &VaultKey, vault_id, item_id, ik: &ItemKey) -> Vec<u8>`
-  - `pub fn open_item_key(vk, vault_id, item_id, sealed) -> Result<ItemKey, CryptoError>`
-  - `pub fn seal_content(ik, vault_id, item_id, revision: u64, plaintext: &[u8]) -> Vec<u8>`
-  - `pub fn open_content(ik, vault_id, item_id, revision, sealed) -> Result<SecretBytes, CryptoError>`
-  - `pub fn seal_vault_meta(vk, vault_id, plaintext) -> Vec<u8>` / `open_vault_meta(...)`
-- **Padding** (`padding.rs`): plaintext becomes `u32 BE length || data || zeros`. The total is padded to the next power of two, at least 256 and at most 65536. Beyond that it is padded to the next multiple of 65536. Unpad rejects a length larger than the buffer.
+    - Refuses low-order recipient keys.
+  - `VaultKey::unwrap(me: &AccountKeys, vault_id: &[u8; 16], member_id: &[u8; 16], version: u32, wrapped: &[u8], expected_commitment: &[u8; 32]) -> Result<VaultKey, CryptoError>`
+    - Recomputes the commitment and compares it in constant time.
+    - `expected_commitment` must come from a verified grant that matches the vault log's single commitment for this (vault, version).
+  - `pub const GRANT_SIG_LABEL: &str = "maurus/sig/vault-key-grant/v1"`
+  - `pub struct Grant<'a> { pub vault_id: &'a [u8; 16], pub version: u32, pub member_id: &'a [u8; 16], pub recipient: &'a PublicIdentity, pub level: u8, pub commitment: &'a [u8; 32], pub wrapped: &'a [u8] }`
+  - `pub fn sign_grant(granter: &AccountKeys, grant: &Grant) -> [u8; 64]`
+  - `pub fn verify_grant(granter: &PublicIdentity, grant: &Grant, sig: &[u8; 64]) -> Result<(), CryptoError>`
+  - `pub struct ItemKey` — carries its `vault_id` and `item_id`.
+    - `ItemKey::generate(vault_id: [u8; 16], item_id: [u8; 16]) -> Self` (by value)
+    - getters `pub fn vault_id(&self) -> &[u8; 16]`, `pub fn item_id(&self) -> &[u8; 16]`
+  - `pub fn seal_item_key(vk: &VaultKey, ik: &ItemKey) -> Result<Vec<u8>, CryptoError>` — refuses an item key from another vault.
+  - `pub fn open_item_key(vk: &VaultKey, item_id: &[u8; 16], sealed: &[u8]) -> Result<ItemKey, CryptoError>`
+  - `pub fn seal_content(ik: &ItemKey, revision: u64, plaintext: &[u8]) -> Vec<u8>`
+  - `pub fn open_content(ik: &ItemKey, revision: u64, sealed: &[u8]) -> Result<SecretBytes, CryptoError>`
+  - `pub fn seal_vault_meta(vk: &VaultKey, plaintext: &[u8]) -> Vec<u8>`
+  - `pub fn open_vault_meta(vk: &VaultKey, sealed: &[u8]) -> Result<SecretBytes, CryptoError>`
+- **Padding** (`padding.rs`): plaintext becomes `u32 BE length || data || zeros`. The total is padded to the next power of two, at least 256 and at most 65536. Beyond that it is padded to the next multiple of 65536. Unpad rejects a length larger than the buffer, non-zero padding, and any total size other than the exact bucket.
 
 - [ ] **Step 1: Write the failing tests:**
   - `wrap_unwrap_roundtrip`
