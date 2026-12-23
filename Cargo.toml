@@ -18,7 +18,10 @@ maurus-core = { path = "crates/maurus-core" }
 # Cryptography
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 hkdf = "0.13"
-sha2 = "0.11"
+sha2 = { version = "0.11", features = ["zeroize"] }
+# Not used directly. Present only to turn on `zeroize` for the BLAKE2b state
+# inside argon2 (it hashes the password), which does not forward that feature.
+blake2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 # Not used directly. Present only to turn on `zeroize` for the MAC inside
 # chacha20poly1305, which does not forward that feature.
@@ -51,3 +54,18 @@ tempfile = "3"
 
 [profile.release]
 overflow-checks = true
+
+# Argon2id at the enforced minimum (64 MiB) is very slow unoptimised. Optimise
+# only the hashing crates so debug builds and tests stay fast.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+# `test` inherits from `dev`; repeated so the intent survives a profile change.
+[profile.test.package.argon2]
+opt-level = 3
+
+[profile.test.package.blake2]
+opt-level = 3

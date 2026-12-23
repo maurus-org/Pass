@@ -76,6 +76,13 @@ does not provide these protections yet.
   copies that we cannot wipe, for example the per-nonce HChaCha20 subkey in
   `chacha20`. The planned mitigation is disabling core dumps and locking secret
   memory (`mlock`), Task 11 of the Phase 1 plan.
+  Other known residues:
+  - `hmac`/`hkdf` (no zeroize hooks in `hkdf`): the padded HMAC key block, the
+    inner hash, and the HKDF-Expand `okm`/`prev` output blocks are left as
+    stack temporaries during `kdf::derive`. The returned PRK and the keyed
+    SHA-256 states are wiped (the `sha2` `zeroize` feature is enabled).
+  - The `unicode-normalization` iterator's small internal buffers used while
+    NFC-normalising the master password.
 
 ## Local threat model (Phase 1)
 

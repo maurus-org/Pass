@@ -19,9 +19,8 @@ impl Key32 {
     #[must_use]
     pub fn random() -> Self {
         // Filled in place: the key never passes through the stack.
-        let mut key = Self(Box::new(Zeroizing::new([0; 32])));
-        getrandom::fill(key.0.as_mut_slice())
-            .expect("operating system random number generator failed");
+        let mut key = Self::zeroed();
+        getrandom::fill(key.expose_mut()).expect("operating system random number generator failed");
         key
     }
 
@@ -40,6 +39,17 @@ impl Key32 {
     #[must_use]
     pub fn expose(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// An all-zero key, to be filled in place through [`Key32::expose_mut`].
+    pub(crate) fn zeroed() -> Self {
+        Self(Box::new(Zeroizing::new([0; 32])))
+    }
+
+    /// Mutably borrows the key bytes, so derived keys can be written straight
+    /// into their final heap location.
+    pub(crate) fn expose_mut(&mut self) -> &mut [u8; 32] {
+        &mut self.0
     }
 }
 
