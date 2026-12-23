@@ -15,7 +15,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 - Crypto: `argon2` 0.6, `hkdf` 0.13 + `sha2`, `chacha20poly1305` 0.11 (XChaCha20-Poly1305), `hpke` 0.15, `x25519-dalek` 3, `ed25519-dalek` 3, `zeroize` 1.9, `secrecy` 0.10, `unicode-normalization`.
 - Storage and encoding: `rusqlite` 0.44 (bundled), `postcard`, `serde`.
 - Features: `totp-rs` 6.
-- CLI and system: `clap` 4, `rpassword` 7, `rustix` (prctl/rlimit/mlock), `arboard` (with the Wayland data-control feature).
+- CLI and system: `clap` 4, `rustix` (prctl/rlimit/mlockall, and the terminal prompts: `rpassword` leaves unwiped copies of the password), `arboard` (with the Wayland data-control feature).
 - Tests: `expectrl` (PTY end-to-end tests), `tempfile`.
 
 **Spec:** `docs/superpowers/specs/2026-12-23-maurus-pass-design.md`. Read it before any task.
