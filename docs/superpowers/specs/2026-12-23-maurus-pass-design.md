@@ -206,12 +206,34 @@ maurus-org/Pass
   server from injecting items.
 
 ### 7.4a Vault manifests (detecting withheld or deleted items)
-Each vault has a signed, hash-chained **vault log**: every item create,
-update and delete appends an entry `{seq, prev_hash, item_id, revision,
-content_hash, author_id}` signed by the author. Clients verify the chain and
-remember the latest head they saw. A server that withholds, deletes, reorders
-or rolls back items breaks the chain or presents an older head, and the
-client reports it. *(My call, from the builder review.)*
+Each vault has a signed, hash-chained **vault log**. Every entry is
+`{vault_id, seq, prev_hash, body, author}`, signed with label
+`maurus/sig/vault-log/v1`; its hash is SHA-256(signing bytes || signature).
+Entry 0 has `prev_hash` all zero; each later entry links to the previous hash.
+Bodies (tag in brackets):
+- [1] `KeyVersion {version, commitment}`. Entry 0 must be version 1. Versions
+  run 1, 2, 3, ... with exactly one commitment per version (spec §7.3).
+- [2] `Meta {revision, key_version, meta_hash}`. Vault name and description.
+  Revisions start at 1 and step by 1. `meta_hash` is SHA-256 of the sealed
+  metadata.
+- [3] `ItemCreate` / [4] `ItemUpdate {item_id, revision, key_version, item_hash}`.
+  Revisions start at 1 with Create and step by 1.
+  `item_hash = SHA-256(aad("maurus/item-hash/v1", [sealed_item_key, sealed_content]))`,
+  which binds **both** ciphertexts. Because the AEAD does not commit to its key,
+  without this a malicious author could make one signed revision decrypt
+  differently for different members.
+- [5] `ItemDelete {item_id, revision}`. Its revision is the previous one + 1, and nothing may follow a delete for that item.
+
+Item and Meta writes must use the **latest** key version, so after a
+rotation nothing new is sealed under a key that a removed member still holds.
+Reads of older items are unaffected. Authorization is checked per entry
+against the log state *before* that entry. In Phase 4 the entries will also
+carry a signed anchor into the org log, so authority is evaluated at that
+position. Clients verify the chain, store `(len, head)`, and reject any load
+that does not extend the stored head. A server that withholds, deletes,
+reorders, rolls back or forks entries is detected. A server that freezes a
+client on an old head can only be detected by comparing heads across clients
+(Phase 4). *(Revised after the Task 7 security review.)*
 
 ### 7.5 Trusting other members' public keys (org PKI)
 A malicious server could hand a client the wrong public key for a colleague,

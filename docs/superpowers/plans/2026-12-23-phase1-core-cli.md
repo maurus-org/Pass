@@ -294,26 +294,15 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 **Files:**
 - Create: `crates/maurus-core/src/vault_log.rs`
 
-**Interfaces:**
-- Consumes: `AccountKeys::sign` and `verify` (Task 4).
-- Produces:
-  - `pub enum Op { Create = 1, Update = 2, Delete = 3 }`
-  - `pub struct LogEntry { pub vault_id: VaultId, pub seq: u64, pub prev_hash: [u8; 32], pub op: Op, pub item_id: ItemId, pub revision: u64, pub content_hash: [u8; 32], pub author: AccountId, pub signature: [u8; 64] }`
-  - Signature: `sign("maurus/sig/vault-log/v1", parts)` where parts = every field except `signature`, each as fixed-width big-endian bytes.
-  - `fn signing_bytes(&self) -> Vec<u8>` = `aad("maurus/sig/vault-log/v1", parts).as_bytes()` (used for the hash).
-  - `fn hash(&self) -> [u8; 32]`
-    - SHA-256 of the signing bytes plus the signature.
-  - `LogEntry::new_signed(prev: Option<&LogEntry>, vault_id, op, item_id, revision, content_hash, author: AccountId, keys: &AccountKeys) -> LogEntry`
-    - Genesis: `seq = 0`, `prev_hash = [0; 32]`.
-  - `pub fn verify_chain(entries: &[LogEntry], vault_id: VaultId, lookup: impl Fn(&AccountId) -> Option<PublicIdentity>) -> Result<[u8; 32], CoreError>`
-    - Returns the head hash. It checks:
-      - seq is contiguous from 0;
-      - `prev_hash` links each entry to the one before;
-      - `vault_id` matches;
-      - signatures are valid;
-      - for each item, revisions strictly increase and start at 1 with `Create`;
-      - nothing follows a `Delete`.
-  - `content_hash` = SHA-256 of the item's `sealed_content` (the ciphertext). For `Delete` it is `[0; 32]`.
+**Interfaces:** *(shipped API after review; see spec §7.4a)*
+- `pub enum EntryBody { KeyVersion{version: u32, commitment: [u8;32]}, Meta{revision: u64, key_version: u32, meta_hash: [u8;32]}, ItemCreate{item_id, revision: u64, key_version: u32, item_hash: [u8;32]}, ItemUpdate{..same..}, ItemDelete{item_id, revision: u64} }`
+- `pub struct LogEntry { pub vault_id, pub seq: u64, pub prev_hash: [u8;32], pub body: EntryBody, pub author: AccountId, pub signature: [u8;64] }`
+  - `LogEntry::new_signed(prev: Option<&LogEntry>, vault_id, body, author, keys: &AccountKeys) -> LogEntry`
+  - `signing_bytes()`, `hash()`, `to_bytes()`, and `from_bytes(&[u8]) -> Result<LogEntry, CoreError>` (strict and canonical)
+- `pub fn item_hash(sealed_item_key: &[u8], sealed_content: &[u8]) -> [u8; 32]`
+- `pub fn verify_chain(entries, vault_id, lookup: impl Fn(&AccountId) -> Option<PublicIdentity>, may_author: impl Fn(&LogEntry, &LogState) -> bool) -> Result<VerifiedLog, CoreError>`
+- `VerifiedLog` getters: `head_hash()`, `len()`, `state()`, `latest_key_version()`, `key_commitments()`, `meta() -> Option<&MetaState>`, `items()`, `item(&ItemId) -> Option<&ItemState>`, `extends(known_len: u64, known_head: &[u8;32]) -> bool`
+- `ItemState` getters: `revision()`, `key_version()`, `item_hash()`, `is_deleted()`
 
 - [ ] **Step 1: Write the failing tests:**
   - `chain_of_three_verifies`
