@@ -30,10 +30,10 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - safety findings beat UX findings;
   - the commit message ends with `Reviewed-by: security-review-agent` and `Reviewed-by: correctness-review-agent`, then the session attribution trailers.
 - **Branch:** `claude/phase1-core-cli`, cut from `claude/design-spec`. Push after every commit. Open no PRs unless the user asks.
-- **Unsafe code:** `#![forbid(unsafe_code)]` at the top of every crate's `lib.rs`/`main.rs`. Use `rustix` safe APIs for prctl, rlimit and mlock.
+- **Unsafe code:** `#![forbid(unsafe_code)]` at the top of every crate's `lib.rs`/`main.rs`. Use `rustix` safe APIs for prctl, rlimit and `mlockall`.
 - **Licenses:** dependencies must be permissive only (MIT, Apache-2.0, BSD-2/3, ISC, Zlib, Unicode-3.0, CC0-1.0), enforced by `deny.toml`. Never copy code from Proton (GPL-3).
 - **Secret types:** every secret type implements `Zeroize + ZeroizeOnDrop`, and its `Debug` prints `[REDACTED]`. No secret ever appears in errors, logs, argv or env.
-- **Errors:** decryption and verification errors are a single opaque variant. They never say which check failed.
+- **Errors:** failures that depend on a secret (unlock, decrypt, unwrap, signature primitives) are a single opaque variant and never say which check failed. `Integrity` errors about public log and row data may carry distinct static reasons (Task 7 ruling).
 - **Argon2id parameters:**
   - default m = 262144 KiB, t = 3, p = 4;
   - floor m ≥ 65536 KiB, t ≥ 3;
@@ -41,28 +41,28 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - **No insecure parameters exist anywhere** (Task 3 ruling). Tests use `KdfParams::MINIMUM` (m = 65536, t = 3, p = 1, the floor); `argon2`/`blake2` are compiled at opt-level 3 in dev/test so this stays fast. The production binary must never enable `test-util` (a release build with it fails to compile).
 - **Master password:** NFC-normalized before the KDF.
 - **AAD encoding:** every AAD is built by `aad(label, parts)`, which writes the label and then each part, each prefixed by its length as a u32 big-endian. Labels are exactly:
-  - `maurus/account-keys/v1`
-  - `maurus/vault-meta/v1`
-  - `maurus/item-key/v1`
-  - `maurus/item-content/v1`
-  - `maurus/export/v1`
+  - sealing: `maurus/account-keys/v1`, `maurus/vault-meta/v1`, `maurus/item-key/v1`, `maurus/item-content/v1`, `maurus/export/v1`
+  - HPKE info and HKDF info: `maurus/vault-key-wrap/v1`, `maurus/vault-key-commit/v1`
+  - hashing: `maurus/item-hash/v1`, `maurus/identity-fp/v1`
+  - signatures: `maurus/sig/vault-key-grant/v1`, `maurus/sig/vault-log/v1`
 - **HKDF:** `prk = HKDF-Extract(salt = secret_key_bytes, ikm = argon2_out)`, then:
   - `kek = Expand(prk, "maurus/kek/v1", 32)`
   - `auth_key = Expand(prk, "maurus/auth/v1", 32)`
+  - These two labels and `maurus/export-key/v1` (Task 13) are raw HKDF info strings, not `aad()`-encoded.
 - **IDs:** 16 random bytes from the OS RNG (`Id([u8; 16])`), displayed as lowercase hex.
 - **Data directory:** `$XDG_DATA_HOME/maurus-pass/` (fallback `~/.local/share/maurus-pass/`).
   - The directory is 0700. The files `vault.db` and `secret-key` are 0600.
   - Refuse to run if permissions are looser, printing the `chmod` fix.
   - `MPASS_DATA_DIR` overrides the location, for tests and multiple profiles. It is not a secret.
 - **Clipboard:** auto-clear after 30 s, and only if the clipboard still holds our value. Set with `exclude_from_history`. **Never** fall back to printing a secret when the clipboard is unavailable.
-- **CI:** `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` and `cargo deny check`. Third-party actions are pinned by full commit SHA.
+- **CI:** `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --locked --workspace`, `cargo build --release --locked -p mpass` and `cargo deny --all-features check`. Third-party actions are pinned by full commit SHA.
 
 ## Review Focus
 
 1. **Wrong master password or wrong/missing Secret Key.** The user sees one message, "Could not unlock: wrong master password or Secret Key", with exit code 2. It never says which one was wrong, never panics, and leaves the files untouched. (Tests: Task 9 `unlock_wrong_password_and_wrong_secret_key_same_error`; Task 12 `e2e_wrong_password`.)
 2. **Corrupt or truncated `vault.db` or `secret-key`.** The app fails closed with a clear message and never rewrites or "repairs" the file. (Tests: Task 8 `open_rejects_corrupt_db`; Task 9 `unlock_rejects_malformed_secret_key_file`.)
 3. **No TTY**, for example piped stdin or cron. The password prompt refuses with "mpass needs an interactive terminal to read the master password". It never reads the password from stdin. (Test: Task 12 `e2e_no_tty_refuses`.)
-4. **No clipboard**, for example over SSH or with no Wayland/X display. `--copy` fails with "No clipboard available; use `mpass show ITEM --reveal`", exit code 3, and the secret is not printed. (Test: Task 14 `copy_without_display_does_not_print_secret`.)
+4. **No clipboard**, for example over SSH or with no Wayland/X display. `--copy` fails with "No clipboard available; use `mpass show ITEM --reveal`", exit code 3, and the secret is not printed. (`ITEM` is the literal word, so nothing from the vault is echoed.) (Test: Task 14 `copy_without_display_does_not_print_secret`.)
 5. **Two `mpass` processes writing at once.** SQLite `busy_timeout` is 5000 ms and all writes go through transactions. Both writes land, or one fails with "vault is busy, try again", and the log chain stays valid. (Test: Task 8 `concurrent_writers_keep_log_valid`.)
 
 ---
@@ -330,25 +330,26 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 - Produces:
   - `pub struct DataDir { pub root: PathBuf }`
     - `DataDir::resolve() -> Result<DataDir, CoreError>` — reads `MPASS_DATA_DIR` or the XDG location.
-    - `fn create_secure(&self) -> Result<(), CoreError>` — 0700.
-    - `fn check_permissions(&self) -> Result<(), CoreError>` — dir 0700, files 0600, owned by the current uid; the error carries the `chmod` hint.
+    - `fn create_secure(&mut self) -> Result<(), CoreError>` — 0700.
+    - `fn check_permissions(&mut self) -> Result<(), CoreError>` — dir 0700, files 0600, owned by the current uid; the error carries the `chmod` hint.
     - `fn db_path()`, `fn secret_key_path()`
   - `pub struct Store` — owns a `rusqlite::Connection`.
     - `Store::create(path) -> Result<Store, CoreError>` — fails if the file exists.
     - `Store::open(path) -> Result<Store, CoreError>`
-    - Raw row CRUD for each table below, all inside `fn tx<T>(&mut self, f: impl FnOnce(&Transaction) -> Result<T, CoreError>) -> Result<T, CoreError>`.
-- **Schema:**
+    - Raw row CRUD for each table below, all inside `fn tx<T>(&mut self, f: impl FnOnce(&Tx) -> Result<T, CoreError>) -> Result<T, CoreError>`.
+- **Schema** (as shipped; `migrations/0001_init.sql` is authoritative):
   - `meta(key TEXT PK, value BLOB)` — includes `schema_version = 1`.
   - `account(id BLOB PK, kdf_m INT, kdf_t INT, kdf_p INT, salt BLOB, sealed_keys BLOB, x25519_pub BLOB, ed25519_pub BLOB)`
   - `vaults(id BLOB PK, sealed_meta BLOB, current_key_version INT, deleted INT DEFAULT 0)`
-  - `vault_key_wraps(vault_id, key_version, member_id, wrapped BLOB, level INT, signer_id BLOB, signature BLOB, PK(vault_id, key_version, member_id))`
-  - `items(id BLOB PK, vault_id BLOB, revision INT, vault_key_version INT, sealed_item_key BLOB, sealed_content BLOB, author_id BLOB, created INT, updated INT, deleted INT DEFAULT 0)`
+  - `vault_key_wraps(vault_id, key_version, member_id, recipient_x25519 BLOB, level INT, commitment BLOB, wrapped BLOB, signer_id BLOB, signature BLOB, PK(vault_id, key_version, member_id))`
+  - `items(id BLOB PK, vault_id BLOB, revision INT, key_version INT, sealed_item_key BLOB, sealed_content BLOB, author_id BLOB, created INT, updated INT, deleted INT DEFAULT 0)`
   - `vault_log(vault_id BLOB, seq INT, entry BLOB, PK(vault_id, seq))`
+  - `vault_heads(vault_id BLOB PK, len INT, head BLOB)`
 - **Connection setup:**
   - `PRAGMA journal_mode = WAL`, `foreign_keys = ON`, `secure_delete = ON`.
   - `busy_timeout` 5000 ms.
   - `SQLITE_BUSY` maps to `CoreError::Busy`.
-  - New files are created with umask 0o077.
+  - New files are created with explicit mode 0600.
 
 - [ ] **Step 1: Write the failing tests:**
   - `create_sets_0600_and_dir_0700`
@@ -367,7 +368,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 ### Task 9: `Session` — account init, unlock, vaults, items
 
 **Files:**
-- Create: `crates/maurus-core/src/{session.rs,resolve.rs}`
+- Create: `crates/maurus-core/src/resolve.rs` and `crates/maurus-core/src/session/` (shipped as a module directory)
 - Test: `crates/maurus-core/tests/session.rs`
 
 **Interfaces:**
@@ -399,7 +400,8 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
     - `fn list_items(&mut self, vault: Option<VaultId>, query: Option<&str>) -> Result<Vec<ItemSummary>, CoreError>`
       - `pub struct ItemSummary { pub id: ItemId, pub vault: VaultId, pub title: String, pub username: Option<String>, pub urls: Vec<String> }` — never the password.
       - The query is a case-insensitive substring match on title, username and urls.
-  - `fn change_password(&mut self, dir: &DataDir, old: &SecretString, new: &SecretString) -> Result<(), CoreError>`
+  - `fn change_password(&mut self, old: &SecretString, new: &SecretString) -> Result<PasswordChanged, CoreError>` (shipped API)
+    - `PasswordChanged { pub wal_truncated: bool }`. `Ok` means the new password is in effect; `Err` means nothing changed, except if the disk fails during the commit itself.
     - Re-verifies `old`, then reseals the account keys with a new salt in one transaction.
   - `fn resolve_item(&mut self, query: &str) -> Result<ItemId, CoreError>` (in `resolve.rs`). Matches in order:
     1. A hex id prefix of at least 4 characters.
@@ -409,7 +411,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
     If more than one item matches at any step, it returns `Ambiguous(titles with id prefixes)`.
 - **Every read verifies, before any decryption is returned:**
   - the vault log chain (`verify_chain`, with self as the only known author);
-  - that the item's latest log entry matches the item row's `revision` and SHA-256(`sealed_content`);
+  - that the item's latest log entry matches the item row's `revision`, `key_version` and `item_hash(sealed_item_key, sealed_content)`;
   - that the vault-key wrap signature verifies against a signer holding level 3.
 
   Any failure returns `CoreError::Integrity(..)`.
@@ -439,35 +441,24 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 ### Task 10: Password generator and TOTP
 
 **Files:**
-- Create:
-  - `crates/maurus-core/src/{generator.rs,totp.rs}`
-  - `crates/maurus-core/data/eff_large_wordlist.txt`
-- Vendor the EFF large wordlist (7776 words, CC-BY 3.0) from a copy published on crates.io or GitHub. Record the source and SHA-256 in `data/README.md`.
+- Create: `crates/maurus-core/src/{generator.rs,totp.rs}`, `crates/maurus-core/data/{eff_large_wordlist.txt,README.md}`
+- Modify: root `Cargo.toml` if `totp-rs` needs a feature (keep `zeroize`), `crates/maurus-core/{Cargo.toml,src/lib.rs}`
+
+**Wordlist:** vendor the EFF large wordlist (7776 words, CC-BY 3.0) from a published copy. Cross-check at least two independent published copies and pin the SHA-256 in a test. `data/README.md` records the sources, the hash and the attribution. CC-BY 3.0 covers this data file only; it is a recorded exception, and `deny.toml` stays unchanged because it governs crates.
 
 **Interfaces:**
-- Produces:
-  - `pub struct CharsetOpts { pub length: usize, pub lower: bool, pub upper: bool, pub digits: bool, pub symbols: bool }`
-    - `Default` = 20, all classes on.
-  - `pub fn generate_password(o: &CharsetOpts) -> Result<Zeroizing<String>, CoreError>`
-    - Uses `OsRng`, with rejection sampling (no modulo bias).
-    - Guarantees at least one character from each enabled class.
-    - Length must be 8..=128.
-  - `pub fn generate_passphrase(words: usize, sep: char) -> Result<Zeroizing<String>, CoreError>`
-    - Default 6 words; allowed range 4..=20.
-  - `pub fn totp_now(secret: &str, now_unix: u64) -> Result<(Zeroizing<String>, u64), CoreError>`
-    - Accepts an `otpauth://` URI or raw base32.
-    - Returns the code and the seconds remaining.
+- `pub struct CharsetOpts { pub length: usize, pub lower: bool, pub upper: bool, pub digits: bool, pub symbols: bool }`; `Default` = 20, all classes on.
+- `pub fn generate_password(o: &CharsetOpts) -> Result<Zeroizing<String>, CoreError>`
+  - Randomness from `getrandom`, with rejection sampling (no modulo bias).
+  - At least one character of each enabled class, reached by redrawing the **whole** password. Never force a class into a position.
+  - Length 8..=128. The buffer is pre-sized, and rejected candidates are wiped.
+- `pub fn generate_passphrase(words: usize, sep: char) -> Result<Zeroizing<String>, CoreError>` — default 6 words, range 4..=20.
+- `pub fn totp_now(secret: &str, now_unix: u64) -> Result<(Zeroizing<String>, u64), CoreError>`
+  - Accepts an `otpauth://totp/` URI or raw base32 (case-insensitive; spaces and `=` padding ignored). Returns the code and the seconds remaining.
+  - Accepts secrets from 80 bits up, because many sites still issue 80-bit ones. `totp-rs` refuses those by default and has no getters to check a parsed URI, so parse the URI parameters ourselves, validate, then use its `Builder` without the compliance check: secret 10..=128 bytes, digits 6..=8, period 1..=300 (0 would panic), algorithm SHA1/SHA256/SHA512.
+  - Every failure is `InvalidInput("invalid TOTP secret")`. It never echoes the input.
 
-- [ ] **Step 1: Write the failing tests:**
-  - `wordlist_has_7776_unique_words`
-  - `password_length_and_classes`
-  - `password_rejects_all_classes_off`
-  - `password_rejects_len_7_and_129`
-  - `passphrase_word_count`
-  - `password_no_obvious_bias` — 20000 one-character draws over the digits charset; each digit count is within 1700..2300.
-  - `totp_rfc6238_vector` — SHA1 secret `"12345678901234567890"` at T = 59 gives `"94287082"` with 8 digits (via URI).
-  - `totp_accepts_base32`
-  - `totp_rejects_garbage`
+- [ ] **Step 1: Write the failing tests:** `wordlist_has_7776_unique_words_and_pinned_hash`; `password_length_and_classes`; `password_rejects_all_classes_off`; `password_rejects_len_7_and_129`; `passphrase_word_count` (separator `|`, because some EFF words contain `-`); `sampler_no_obvious_bias` (the internal sampler, 20000 draws over 10 symbols, each count within 1700..2300); `totp_rfc6238_vector` (SHA1 secret `"12345678901234567890"`, T = 59, 8 digits via URI gives `"94287082"`); `totp_accepts_base32`; `totp_accepts_80_bit_secret`; `totp_rejects_zero_period`; `totp_rejects_garbage` (and the error does not contain the input).
 - [ ] **Step 2:** Run the tests. Expected: FAIL.
 - [ ] **Step 3:** Implement the items listed under Interfaces.
 - [ ] **Step 4:** Run the tests. Expected: PASS.
@@ -476,30 +467,31 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 ### Task 11: Process hygiene and TTY prompt
 
 **Files:**
-- Create: `crates/mpass/src/{hygiene.rs,prompt.rs}`
+- Create: `crates/mpass/src/{hygiene.rs,prompt.rs,error.rs}`, `crates/mpass/data/` (common-password list with source, license and SHA-256)
+- Modify: `crates/maurus-crypto/src/{error.rs,kdf.rs}`, `crates/maurus-core/src/{error.rs,lib.rs,session/account.rs}`, `crates/maurus-core/tests/session.rs` (tests that expect the old init errors), `crates/mpass/{Cargo.toml,src/main.rs}`
 
 **Interfaces:**
-- Produces:
-  - `pub enum CliError { NoTty, NoClipboard, Usage(String), Core(CoreError) }` in `crates/mpass/src/error.rs`, with `fn exit_code(&self) -> i32` mapping to the codes in Task 12.
-  - `pub fn harden_process() -> Vec<&'static str>`
-    - `rustix::process::set_dumpable(false)`
-    - `setrlimit(Core, 0, 0)`
-    - Tries `mlockall(CURRENT | FUTURE)`; on failure, returns the warning `"memory locking unavailable; secrets may reach swap"`.
-    - Called first thing in `main`.
-  - `pub fn prompt_secret(label: &str) -> Result<SecretString, CliError>`
-    - Opens `/dev/tty` and reads without echo (`rpassword::prompt_password`).
-    - If `/dev/tty` cannot be opened, returns `CliError::NoTty`, shown as "mpass needs an interactive terminal to read the master password".
-  - `pub fn prompt_new_master() -> Result<SecretString, CliError>`
-    - Asks twice; they must match.
-    - Minimum 12 characters; rejects passwords that appear in the top 10k common list (bundled, any permissive-licensed list).
-  - `pub fn prompt_line(label) -> Result<String, CliError>` — non-secret input from `/dev/tty`.
+- `CryptoError::OutOfMemory` and `CoreError::OutOfMemory`: an Argon2 allocation failure gets its own error, shown as "not enough memory". It must never appear as a wrong password. It reveals nothing secret: the KDF parameters are public.
+- `CoreError::IncompleteInit(String)`: replaces the `Integrity` and `Io` errors that tell the user how to recover from an interrupted `init`. It carries the instructions, never claims tampering, and says to **move files away, never to delete them**.
+  - A `vault.db` without an account row counts as incomplete only if it has no vaults, log entries, stored heads, wraps or items. With any of those it is a damaged vault that may hold recoverable data: `Integrity`.
+- `maurus-core` re-exports `KdfParams`, `SecretKey`, `SecretString`, `ExposeSecret` and `Zeroizing`, so `mpass` never depends on `maurus-crypto`.
+- `pub enum CliError { NoTty, NoClipboard, NoVault, Cancelled, UnlockFailed, Harden(&'static str), Usage(String), Io(String), Core(CoreError) }` with `fn exit_code(&self) -> i32` per the table in Task 12.
+  - `UnlockFailed` is built only where `Session::unlock` returns `Crypto`, so a mistyped password is never reported as tampering.
+- `pub fn harden_process() -> Result<Vec<&'static str>, CliError>`, called first in `main`; the `Vec` holds warnings:
+  - set the umask to 0o077;
+  - `rustix::process::set_dumpable_behavior(NotDumpable)` and core limit 0;
+  - raise the soft `RLIMIT_MEMLOCK` to the hard limit, then `mlockall(CURRENT | FUTURE)` **only if that limit is unlimited**. With a finite limit lock **nothing** and return the warning `"memory locking is unavailable; secrets may reach swap"`.
+  - **Why:** with a finite limit, `FUTURE` makes the 256 MiB Argon2 allocation fail, so every unlock breaks, and `CURRENT` alone can crash the process when the stack grows past the limit (both reproduced with the common 8 MiB default). At startup there are no secrets to lock yet.
+  - Failure of the first two items is fatal: `CliError::Harden`. The memory-lock warning is printed by `init` only, not on every command.
+- `pub fn prompt_secret(label: &str) -> Result<SecretString, CliError>` — `/dev/tty`, no echo. If it cannot be opened: `NoTty`, "mpass needs an interactive terminal to read the master password".
+- `pub fn prompt_new_password(label: &str) -> Result<SecretString, CliError>` — asks twice; at least 12 characters; refuses anything on the bundled common list. Used for master passwords **and** export passphrases.
+- `pub fn prompt_line(label: &str) -> Result<String, CliError>` — echoes, so it is for non-secret input only.
+- `pub fn prompt_notes(label: &str) -> Result<Zeroizing<String>, CliError>` — several lines, ended by a line holding only `.`. It echoes, because a long note cannot be typed blind; the prompt says so.
+- `main` returns an `ExitCode` and never calls `process::exit`, so the session closes, the write-ahead log is folded in and secrets are wiped.
+- `pub fn print_to_tty(text: &str) -> Result<(), CliError>` — writes to `/dev/tty`, so a redirected stdout never captures the Secret Key.
+- The prompt logic takes a `BufRead + Write` seam for unit tests; the public functions bind it to `/dev/tty`.
 
-- [ ] **Step 1: Write the failing tests:**
-  - `harden_makes_process_non_dumpable` — after the call, `rustix::process::dumpable()` is false.
-  - `core_limit_zero`
-  - `new_master_rejects_short`
-  - `new_master_rejects_common` (`"password1234"`)
-  - The prompt helpers take a `&mut impl BufRead + Write` seam internally, so they can be unit-tested; the public functions bind it to `/dev/tty`.
+- [ ] **Step 1: Write the failing tests:** `harden_makes_process_non_dumpable`; `core_limit_zero`; `new_password_rejects_short`; `new_password_rejects_common` (`"password1234"`); `new_password_rejects_mismatch`; `argon2_allocation_failure_is_out_of_memory` (a child process with a small `RLIMIT_AS`, because overcommit can let a large request succeed); `accountless_db_with_items_is_integrity_not_incomplete`; `unlock_works_with_8_mib_memlock_limit` (a child process, dropped to a non-root user when the test runs as root, with an 8 MiB limit, hardens itself and unlocks a DEFAULT-params vault).
 - [ ] **Step 2:** Run the tests. Expected: FAIL.
 - [ ] **Step 3:** Implement the items listed under Interfaces.
 - [ ] **Step 4:** Run the tests. Expected: PASS.
@@ -508,80 +500,93 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 ### Task 12: CLI — init, unlock, emergency kit, vault and item commands
 
 **Files:**
-- Create: `crates/mpass/src/{cli.rs,commands/{mod.rs,init.rs,vault.rs,item.rs,gen.rs,totp.rs}}`
-- Test: `crates/mpass/tests/e2e.rs` (uses `expectrl` to drive a real PTY; `MPASS_DATA_DIR` points at a tempdir; `init` uses the normal DEFAULT params — fast enough because argon2 is optimized in dev builds; there is no fast-KDF switch)
+- Create: `crates/mpass/src/{cli.rs,render.rs,commands/{mod.rs,init.rs,vault.rs,item.rs,gen.rs,totp.rs}}`
+- Modify: `crates/mpass/{Cargo.toml,src/main.rs}`
+- Test: `crates/mpass/tests/e2e.rs` (uses `expectrl` to drive a real PTY; `MPASS_DATA_DIR` points at a tempdir; `init` uses the normal DEFAULT params; there is no fast-KDF switch)
 
 **Interfaces:**
 - Consumes: `Session` (Task 9), generators (Task 10), prompts (Task 11).
-- **Commands** (clap derive), as in spec §9:
-  - `init`
-  - `emergency-kit`
+- **Commands** (clap derive):
+  - `init`, `emergency-kit`
   - `vault list|create NAME|rename VAULT NAME|delete VAULT`
   - `add login|note [--vault V] [--generate]`
-  - `list [--vault V] [QUERY]`
-  - `show ITEM [--reveal]`
-  - `edit ITEM`
+  - `list [--vault V] [QUERY]`, `show ITEM [--reveal]`, `edit ITEM`
   - `rm ITEM` — asks "Delete '<title>'? [y/N]".
   - `gen [--length N | --words N] [--no-symbols] [--no-digits] [--no-upper]`
   - `totp ITEM`
+- `VAULT` is a name (exact, case-insensitive) or a hex id prefix of at least 4 characters, resolved in the CLI through `Session::list_vaults`. More than one match is an error that lists the candidates.
 - **`init` flow:**
-  1. `prompt_new_master`.
-  2. Create the account.
-  3. Print the Secret Key with the warning: "Write this down and keep it safe. You need it plus your master password to unlock on a new device. Losing both this key and every device means losing your account."
-  4. Require the user to retype the Secret Key's last group; retry up to 3 times, then abort and delete the created data dir.
-- **Rendering:**
-  - `show` without `--reveal` prints the password as `••••••••`.
-  - `gen` prints the generated secret. It was explicitly requested and is not stored.
-- **Exit codes:**
-  - 0 — ok
-  - 1 — usage
-  - 2 — unlock failed
-  - 3 — clipboard unavailable
-  - 4 — integrity failure: "Vault integrity check failed — data may have been tampered with. Do not trust this vault; restore from backup."
-  - 5 — not found or ambiguous
-  - 6 — busy
+  1. `prompt_new_password`, then `Session::init` with `KdfParams::DEFAULT`.
+  2. `print_to_tty` the Secret Key with: "Write this down and keep it safe. You need it plus your master password to unlock on a new device. Losing both this key and every device means losing your account."
+  3. Ask the user to retype the last group, up to 3 times. If it never matches, **delete nothing**: say the vault is ready but the Secret Key is unconfirmed, and point to `mpass emergency-kit`. Exit 0.
+- **Item input:** password, TOTP secret and hidden field values are read with `prompt_secret`, notes with `prompt_notes`. `add` and `edit` then ask "Add a custom field? [y/N]", and for each one its name, whether it is hidden, and its value. `edit` builds each new secret at full size and replaces the old one; it never appends to a secret string.
+- **Rendering** (`render.rs`):
+  - Every string that came out of a vault, plus every error text, goes through one function, `fn safe(&str) -> String`. It escapes C0/C1 controls (including ESC, CR and backspace), bidi controls and other zero-width characters as `\u{..}`. In notes shown with `--reveal`, newline is kept. If escaping changed a revealed secret, print a line saying so and suggest `mpass get ITEM --copy`, since the escaped text is not the real value. A shared vault can hold hostile titles that rewrite the screen or set the clipboard.
+  - Without `--reveal`, `show` prints `••••••••` (fixed length) for the password, TOTP secret, notes and hidden fields, and says only that they exist.
+  - `list` prints id prefix, title, username and URLs only.
+  - `gen` and `totp ITEM` print their result, because that is what was asked for.
+- `--help` notes that item titles given as arguments are visible to other local users in the process list, and that an id prefix avoids that.
+- **Exit codes and messages:**
+
+| Code | Errors | Message |
+|---|---|---|
+| 0 | — | ok (also `--help` and `--version`) |
+| 1 | `Usage`, `Cancelled`, `Harden`, `NoVault`, `Io` (both), `InvalidInput`, `OutOfMemory`, `Locked` | the specific reason; `NoVault`: "No vault here yet. Run `mpass init`." |
+| 2 | `UnlockFailed` | "Could not unlock: wrong master password or Secret Key" |
+| 3 | `NoClipboard` | per Review Focus 4 |
+| 4 | `Integrity`, and `Core(Crypto)` after unlock | "Vault integrity check failed: <static reason>. The data may be damaged or tampered with. Do not trust this vault; restore a backup copy of the data directory." |
+| 5 | `NotFound`, `Ambiguous` | with the candidates |
+| 6 | `Busy` | "vault is busy, try again" |
+| 7 | `IncompleteInit` | its own recovery instructions |
+| 8 | `NoTty` | per Review Focus 3 |
+
+  - Clap exits with 2 on a usage error, which would look like a failed unlock. Use `try_parse` and map its errors to 1, and help and version to 0.
+  - `NoVault` is returned when neither `vault.db` nor any other vault file exists, before asking for a password. If `vault.db` is missing but `secret-key` or a `vault.db-wal`, `-shm` or `-journal` is present, return `IncompleteInit`: the database may have been moved or lost, so look for a backup first.
 
 - [ ] **Step 1: Write the failing e2e tests:**
   - `e2e_init_then_add_list_show`
   - `e2e_wrong_password` — exit 2, with the exact single message.
-  - `e2e_no_tty_refuses` — run with stdin from a pipe and no controlling tty (`setsid`); exit code ≠ 0 and the NoTty message.
-  - `e2e_show_masks_without_reveal`
+  - `e2e_no_tty_refuses` — piped stdin and no controlling tty; exit 8 and the NoTty message.
+  - `e2e_usage_error_exits_1`, `e2e_no_vault_says_run_init`
+  - `e2e_show_masks_every_secret_without_reveal` — password, TOTP secret, notes and a hidden field are all absent from the output.
+  - `e2e_hostile_title_is_escaped` — a title with an ESC sequence, CR and U+202E, created through `Session` because a terminal will not pass a raw CR; the raw bytes never appear in `list`, `show`, `rm` or the ambiguous-match output.
   - `e2e_rm_requires_confirmation`
-  - `e2e_secret_never_in_argv` — clap has no flag accepting a password; assert `--help` for `add` lists no `--password`.
-  - `e2e_init_aborts_on_wrong_confirmation` — the data dir is removed.
-- [ ] **Step 2:** Run `cargo test -p mpass --features test-util`. Expected: FAIL.
+  - `e2e_secret_never_in_argv` — no command has a flag that takes a secret.
+  - `e2e_init_unconfirmed_key_keeps_everything` — three wrong confirmations; the vault still unlocks, and an unrelated file already in the data directory survives.
+  - `e2e_secret_key_not_on_stdout` — `init` with stdout redirected to a file; the file does not contain the key.
+  - `e2e_emergency_kit`, `e2e_edit`, `e2e_vault_rename_and_delete`, `e2e_gen`, `e2e_totp`
+  - `e2e_incomplete_init_message` — exit 7, and the text does not mention tampering.
+- [ ] **Step 2:** Run `cargo test -p mpass`. Expected: FAIL.
 - [ ] **Step 3:** Implement the commands listed under Interfaces.
 - [ ] **Step 4:** Run the tests. Expected: PASS.
 - [ ] **Step 5:** Commit `feat(cli): init, vault and item commands`.
 
-### Task 13: Change password and encrypted export
+### Task 13: Change password and export
 
 **Files:**
-- Create:
-  - `crates/maurus-core/src/export.rs`
-  - `crates/mpass/src/commands/{passwd.rs,export.rs}`
+- Create: `crates/maurus-core/src/export.rs`, `crates/mpass/src/commands/{passwd.rs,export.rs}`, `tools/vectors/export.py`
+- Modify: `crates/maurus-crypto/src/{kdf.rs,lib.rs}`, `crates/maurus-core/src/{lib.rs,session/account.rs}` (a crate-private "is this the master password" check over `open_account`), `crates/mpass/src/cli.rs`
 
 **Interfaces:**
-- Produces:
-  - `pub fn export_encrypted(s: &mut Session, passphrase: &SecretString, params: KdfParams) -> Result<Vec<u8>, CoreError>`
-  - `pub fn decrypt_export(bytes: &[u8], passphrase: &SecretString) -> Result<Vec<(String, Vec<ItemV1>)>, CoreError>`
-  - **Format:**
-    - Header: `b"MPASSEXP"`, `u16 BE` version 1, then m, t, p as `u32 BE` each, then the 16-byte salt.
-    - Body: `seal(Key32 from Argon2id(passphrase NFC, salt), aad("maurus/export/v1", &[header]), postcard(vaults))`.
-    - No Secret Key is involved, so an export is portable.
-    - The params are validated on decrypt.
-  - `mpass export --encrypted FILE` — asks for the export passphrase twice; the file is created with mode 0600 and must not already exist.
-  - `mpass export --plaintext FILE` — the user must type `I understand this file is not encrypted`; writes JSON with mode 0600.
-  - `mpass passwd` — calls `Session::change_password`.
+- `maurus-crypto`: `pub fn derive_export_key(passphrase: &SecretString, salt: &Salt, params: &KdfParams) -> Result<Key32, CryptoError>`
+  - Same validation, NFC normalization, Argon2id and wiping as `derive`. Then `HKDF-Extract(salt = none, ikm = argon2_out)` and `Expand("maurus/export-key/v1", 32)`. No Secret Key is involved, so an export is portable.
+- `pub fn export_encrypted(s: &mut Session, passphrase: &SecretString) -> Result<Vec<u8>, CoreError>`
+  - Always uses `KdfParams::DEFAULT` and a fresh salt.
+  - Refuses an empty passphrase, and refuses the current master password (checked by trying to open the account with it). The export file has no Secret Key protection, so reuse would let anyone holding the file guess the master password offline.
+- `pub fn decrypt_export(bytes: &[u8], passphrase: &SecretString) -> Result<Vec<(String, Vec<ItemV1>)>, CoreError>`
+- **Format:** header `b"MPASSEXP"`, `u16 BE` version 1, then m, t, p as `u32 BE`, then the 16-byte salt. Body `seal(key, aad("maurus/export/v1", &[header]), postcard(vaults))`. Params are validated on decrypt.
+- **Buffers:** serialize into an exactly pre-sized `Zeroizing` buffer, as `encode_item` does. Plaintext JSON is written the same way or field by field. Never use a growing serializer: it leaves unwiped copies of every secret.
+- `mpass export --encrypted FILE` — passphrase through `prompt_new_password`.
+- `mpass export --plaintext FILE` — the user must type `I understand this file is not encrypted`.
+- Both exports create the file with `create_new`, mode 0600 and no symlink following. An existing file is refused, never overwritten.
+- `mpass passwd` — unlocks with the old password (a wrong one is `UnlockFailed`), then `prompt_new_password`, then `Session::change_password`:
+  - `Ok`: "Your new master password is now in effect." If `wal_truncated` is false, add that old key material may remain on disk until the next change.
+  - `Io`: "The disk failed during the change. Keep BOTH passwords and check which one unlocks."
+  - `Busy`: "Nothing changed. Your old password is still valid. Try again."
+  - Any other error: "This command changed nothing." followed by the reason. For `Integrity` or `Crypto`, add that the account may have been changed elsewhere, for example by another `mpass passwd`.
+- **Known gap:** Phase 1 has no import command, so an encrypted export can only be read back by `decrypt_export`. Import comes in Phase 3 with a batch append API. Until then the documented backup is a copy of the **whole data directory** made while `mpass` is not running, restored into an empty directory. Copying only `vault.db` and `secret-key` can lose changes still in `vault.db-wal`, and restoring next to a leftover `-wal` can apply the wrong ones. Such a copy holds the Secret Key, so only the master password protects it. `export --help` and the README say all of this.
 
-- [ ] **Step 1: Write the failing tests:**
-  - `export_roundtrip`
-  - `export_wrong_passphrase_fails`
-  - `export_tampered_header_fails` — change m in the header; decryption fails.
-  - `export_rejects_weak_params`
-  - `e2e_export_refuses_existing_file`
-  - `e2e_plaintext_export_requires_phrase`
-  - `e2e_passwd_then_unlock`
+- [ ] **Step 1: Write the failing tests:** `export_roundtrip`; `export_wrong_passphrase_fails`; `export_tampered_header_fails`; `export_rejects_weak_params`; `export_refuses_empty_passphrase`; `export_refuses_master_password`; `export_test_vector` (a fixed export file and passphrase, produced by `tools/vectors/export.py`, decrypts to known items); `derive_export_key_test_vector`; `e2e_export_refuses_existing_file_and_symlink` (both modes); `e2e_plaintext_export_requires_phrase`; `e2e_passwd_then_unlock`; `e2e_passwd_busy_says_nothing_changed`.
 - [ ] **Step 2:** Run the tests. Expected: FAIL.
 - [ ] **Step 3:** Implement the items listed under Interfaces.
 - [ ] **Step 4:** Run the tests. Expected: PASS.
@@ -591,36 +596,40 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 
 **Files:**
 - Create: `crates/mpass/src/clipboard.rs`
-- Modify: `cli.rs` — add `get ITEM [FIELD] --copy`, `totp ITEM --copy`, `gen --copy`, and the hidden `__clip-serve` subcommand.
+- Modify: root `Cargo.toml` and `crates/mpass/Cargo.toml` (`arboard`, rustix `stdio`). `cli.rs` — add `get ITEM [FIELD] --copy`, `totp ITEM --copy`, `gen --copy`, and the hidden `__clip-serve` subcommand. `deny.toml` — limit `[graph] targets` to `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, so Windows-only crates of `arboard` are not checked. Do not widen the license list. `.github/workflows/ci.yml` — the `xvfb` job.
 
 **Interfaces:**
-- Produces:
-  - `pub fn copy_with_autoclear(secret: &Zeroizing<String>, timeout: Duration) -> Result<(), CliError>`
-    - Spawns `current_exe() __clip-serve <secs>` detached (`setsid`), with stdin piped.
-    - Writes the secret into the pipe, then closes it. The secret never goes in argv.
-    - Returns once the helper confirms over its stdout that the clipboard is set. On a helper error it returns `CliError::NoClipboard`.
-  - `__clip-serve`:
-    1. Calls `harden_process`.
-    2. Reads the secret from stdin.
-    3. Sets the clipboard with `arboard` using `.exclude_from_history()`.
-    4. Waits/serves until the timeout, then clears the clipboard only if the current contents still equal the secret.
-    5. Zeroizes and exits.
-  - `FIELD` ∈ `password` (default), `username`, `totp`, `url`, or a custom field name.
+- `pub fn copy_with_autoclear(secret: &Zeroizing<String>, timeout: Duration) -> Result<(), CliError>`
+  - Spawns `current_exe() __clip-serve <secs>` with stdin and stdout piped and stderr null, writes the secret into the pipe and closes it. The secret never goes in argv or env.
+  - Returns once the helper confirms over its stdout that the clipboard is set. On a helper error it returns `CliError::NoClipboard`.
+- `__clip-serve`:
+  1. Calls `rustix::process::setsid` itself (`Command::setsid` is unstable and `pre_exec` is unsafe), then `harden_process`.
+  2. Reads the secret from stdin into a wiped buffer.
+  3. Sets the clipboard with `arboard` using `.exclude_from_history()`, confirms, then points its stdout at `/dev/null` (rustix `stdio` feature), so the parent's pipe closes.
+  4. Serves until the timeout, then clears the clipboard only if it still holds the secret.
+  5. Wipes and exits.
+- `FIELD` ∈ `password` (default), `username`, `totp`, `url`, or a custom field name. `totp` copies the current **code**, never the stored secret.
+- `get` without `--copy` prints nothing secret: it exits 1 and says to use `--copy` or `mpass show ITEM --reveal`.
 
 - [ ] **Step 1: Write the failing tests:**
-  - `copy_without_display_does_not_print_secret` — run `mpass get X --copy` with `WAYLAND_DISPLAY` and `DISPLAY` unset; exit 3; stdout and stderr do not contain the password.
-  - `clip_serve_reads_secret_from_stdin_not_args` — inspect the spawned command's args.
-  - `autoclear_clears_after_timeout` — gated on `#[ignore]` unless `MPASS_TEST_X11=1`. CI runs it under `xvfb-run` with a 2-second timeout and asserts the clipboard is empty afterwards.
+  - `copy_without_display_does_not_print_secret` — `WAYLAND_DISPLAY` and `DISPLAY` unset; exit 3; stdout and stderr do not contain the password.
+  - `get_without_copy_prints_no_secret`
+  - `get_totp_copies_code_not_secret`
+  - `clip_serve_reads_secret_from_stdin_not_args` — inspect the spawned command's args and env.
+  - `autoclear_clears_after_timeout` and `autoclear_keeps_newer_contents` — `#[ignore]` unless `MPASS_TEST_X11=1`. CI runs them under `xvfb-run` with a 2-second timeout.
 - [ ] **Step 2:** Run the tests. Expected: FAIL.
 - [ ] **Step 3:** Implement the items listed under Interfaces.
-- [ ] **Step 4:** Run the tests. Expected: PASS. CI gets an `xvfb` job for the ignored test.
+- [ ] **Step 4:** Run the tests. Expected: PASS. CI gets an `xvfb` job for the ignored tests.
 - [ ] **Step 5:** Commit `feat(cli): clipboard copy with auto-clear`.
 
 ### Task 15: Phase 1 security pass and README
 
 **Files:**
-- Create: `README.md` — install, quick start, Secret Key explanation, threat model summary.
+- Create: `README.md` — install, quick start, Secret Key explanation, backups, threat model summary.
+- Modify: `SECURITY.md` — it still says the protections are not built; describe what shipped and its known limits.
+- Test: `crates/maurus-core/src/store.rs` — `schema_is_pinned`, a golden test of the `sqlite_schema` rows. An accidental edit to the migration would otherwise make every existing vault fail to open.
 
-- [ ] **Step 1:** Run the full suite and lints: `cargo test --workspace --all-features && cargo clippy --all-targets -- -D warnings && cargo deny check`. Expected: all green.
-- [ ] **Step 2:** Dispatch a whole-branch security review: two fresh agents read the full diff against the spec, one with the spec's §7, one with §3 and §9. Fix every finding, with each fix its own reviewed commit.
-- [ ] **Step 3:** Commit the README after both reviews.
+- [ ] **Step 1:** Write `schema_is_pinned`, README and SECURITY.md.
+- [ ] **Step 2:** Run the full suite and lints: `cargo test --locked --workspace --all-features && cargo clippy --locked --all-targets --all-features -- -D warnings && cargo deny --all-features check && cargo build --release --locked -p mpass`. Expected: all green.
+- [ ] **Step 3:** Commit after both reviews.
+- [ ] **Step 4:** Whole-branch review: two fresh agents read the full diff against the spec, one with the spec's §7, one with §3 and §9. They also triage the deferred minors in the ledger. Fix every finding, with each fix its own reviewed commit.

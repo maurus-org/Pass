@@ -62,8 +62,8 @@ migration.
 
 - Language: Rust (stable). Linux first.
 - Only well-reviewed crypto crates (RustCrypto, dalek, `hpke`, `argon2`).
-- `#![forbid(unsafe_code)]` everywhere except one small, separately reviewed
-  module for memory locking / core-dump prevention.
+- `#![forbid(unsafe_code)]` everywhere. Memory locking and core-dump
+  prevention use the safe wrappers in `rustix`.
 - All on-disk and on-wire formats are versioned and covered by fixed test
   vectors.
 - Licensing of dependencies: permissive only (MIT, Apache-2.0, BSD, ISC,
@@ -105,20 +105,22 @@ maurus-org/Pass
 ├── crates/
 │   ├── maurus-crypto   # primitives + key hierarchy. Small, no I/O.
 │   ├── maurus-core     # data model, vault/item ops, local store (SQLite),
-│   │                   # password generator, TOTP, permissions model
+│   │                   # password generator, TOTP, access levels
 │   └── mpass           # terminal app (clap)
 ├── docs/
 └── deny.toml, rust-toolchain.toml, CI workflows
 ```
 
-- **`maurus-crypto`** exposes typed keys (`MasterKey`, `AccountKeys`,
-  `VaultKey { version }`, `ItemKey`), `seal`/`open` with mandatory associated
+- **`maurus-crypto`** exposes typed keys (`SecretKey`, `AccountKeys`,
+  `VaultKey`, `ItemKey`), `seal`/`open` with mandatory associated
   data, and signing. It has no I/O and no serde of secrets except through
   explicit export functions. Every secret type is `Zeroize` + `ZeroizeOnDrop`,
   and its `Debug` prints `[REDACTED]`.
 - **`maurus-core`** contains the item schema, the vault operations, the store
-  and the permission evaluation. Phase 2 (GUI) and Phase 4 (server) call this
-  crate. They never call the crypto crate directly.
+  and the authorization checks on log entries. Roles and org permissions are
+  added in Phase 4. Phase 2 (GUI) and Phase 4 (server) call this crate, which
+  re-exports the few crypto types they need. They never call the crypto crate
+  directly.
 - **`mpass`** handles terminal I/O and nothing else.
 
 ## 7. Cryptography and key hierarchy
@@ -126,7 +128,7 @@ maurus-org/Pass
 ### 7.1 Master password → keys
 - Argon2id, random 16-byte salt per account. Default parameters: m = 256 MiB,
   t = 3, p = 4. They are stored with the account and can only be raised. A
-  hard floor (m ≥ 64 MiB, t ≥ 3) and ceiling (m ≤ 4 GiB, t ≤ 20) are
+  hard floor (m ≥ 64 MiB, t ≥ 3) and ceiling (m ≤ 4 GiB, t ≤ 20, p ≤ 16) are
   enforced on read, so a tampered file can neither downgrade them nor lock
   the app up.
 - **Secret Key (user decision, 2026-12-23).** Each account also has a random
@@ -140,8 +142,9 @@ maurus-org/Pass
   - Device storage: a separate file `secret-key` (mode 0600) next to the
     database, outside it. Using the OS keyring is a later option.
   - Emergency kit: `mpass init` shows the Secret Key once, asks the user to
-    re-type part of it to confirm they saved it, and offers a printable kit.
-    `mpass emergency-kit` shows it again after unlock.
+    re-type part of it to confirm they saved it. `mpass emergency-kit` shows it
+    again after unlock. Both write to the terminal only, never to a redirected
+    output. A printable kit comes with the GUI (Phase 2).
   - Adding a device (Phase 4) requires typing the Secret Key or scanning it
     from an existing device.
   - Losing the Secret Key *and* every device means losing the account. That
@@ -159,7 +162,7 @@ maurus-org/Pass
 - Each user has an X25519 key pair (to receive vault keys) and an Ed25519 key
   pair (to sign), both generated at `mpass init`.
 - The private keys are stored sealed with `kek` (XChaCha20-Poly1305, random
-  24-byte nonce, AAD = `"maurus/account-keys/v1" || account_id`).
+  24-byte nonce, AAD = `"maurus/account-keys/v1" | account_id`).
 
 ### 7.3 Vault keys
 - Each vault key is 32 random bytes and carries a **version number**. A
@@ -201,7 +204,8 @@ maurus-org/Pass
   move an item between vaults, swap two items, or roll one back to a stale
   revision without detection. Rollback is detected because clients track the
   highest revision they have seen.
-- Each item revision is signed by its author's Ed25519 key. Clients reject
+- Each item revision is signed by its author's Ed25519 key, through its entry
+  in the vault log (§7.4a). Clients reject
   revisions whose author lacked Write at that time. This keeps a compromised
   server from injecting items.
 
@@ -213,9 +217,13 @@ Entry 0 has `prev_hash` all zero; each later entry links to the previous hash.
 Bodies (tag in brackets):
 - [1] `KeyVersion {version, commitment}`. Entry 0 must be version 1. Versions
   run 1, 2, 3, ... with exactly one commitment per version (spec §7.3).
-- [2] `Meta {revision, key_version, meta_hash}`. Vault name and description.
-  Revisions start at 1 and step by 1. `meta_hash` is SHA-256 of the sealed
-  metadata.
+- [2] `Meta {revision, key_version, meta_hash}`. The vault's name and whether
+  it is deleted. Revisions start at 1 and step by 1. `meta_hash` is SHA-256 of
+  the sealed metadata, whose plaintext is
+  `0x01 | deleted (1 byte, 0 or 1) | name (UTF-8)`, concatenated. Deleting a
+  vault is therefore a signed Meta revision, and is refused while it has live
+  items. The entry does not show the deletion in clear, so readers check it
+  after decrypting the metadata.
 - [3] `ItemCreate` / [4] `ItemUpdate {item_id, revision, key_version, item_hash}`.
   Revisions start at 1 with Create and step by 1.
   `item_hash = SHA-256(aad("maurus/item-hash/v1", [sealed_item_key, sealed_content]))`,
@@ -243,6 +251,11 @@ and so get vault keys wrapped to itself. To prevent this:
   enrol (shown as words/QR).
 - A member's public keys are only trusted once signed by an admin holding the
   `MANAGE_MEMBERS` permission, through a signature chain back to the org root.
+  Replacing the keys of an **existing** member also needs a signature by that
+  member's old key, or a fresh out-of-band check by every client that would
+  wrap a vault key to it. Otherwise one admin could certify their own key under
+  a colleague's name. If the old key may be compromised, its signature proves
+  nothing, and only the out-of-band check counts.
   Role and permission changes are likewise signed records.
 - Clients pin the org root at enrolment and verify every chain locally. The
   server stores and relays these records but cannot forge them.
@@ -255,13 +268,16 @@ and so get vault keys wrapped to itself. To prevent this:
   server cannot backdate a revoked admin's actions or drop a revocation
   without forking the log. Clients compare log heads with each other
   whenever they sync (and show the head hash in the UI), so a forked view is
-  detectable. *(My call.)*
+  detectable. Heads relayed through the server are signed by the reporting
+  member. *(My call.)*
 - **Mutual verification at enrolment.** An admin creates an invite. The
   admin's client generates a one-time 128-bit invite secret, which reaches the
   invitee out-of-band as a code/QR. The invitee's client returns its public
   keys with an HMAC under that secret, and receives the org root fingerprint
-  MACed the same way. Each side rejects a mismatch. The server never sees the
-  secret, so it cannot substitute either key. *(My call.)*
+  MACed the same way. The two MACs use different labels, and each covers the org
+  id, the invite id, the invitee's keys and the org root key. Each side rejects
+  a mismatch. The server never sees the secret, so it cannot substitute either
+  key. *(My call.)*
 - **Owners and the root key.** "Owner" is a signed log entry. The root key is
   wrapped to every owner, there can be several owners, and the app urges at
   least two, so one forgotten password cannot orphan the org. Ownership
@@ -275,11 +291,18 @@ A member has **one account identity** (the X25519/Ed25519 pairs). On the
 server it is stored sealed with `kek`, so it can be unlocked on each device.
 Each device also has its own session/auth credential, so one lost device can
 be signed out on its own. If a device is believed compromised, the member
-rotates their account keys: a new identity is certified in the org log, and
-vaults are re-wrapped. *(My call: per-device keys would make revocation
+replaces their account keys: a new identity is certified in the org log, and
+**every vault key the old identity could open is rotated**, personal vaults
+included. Re-wrapping the same vault keys would not help, because whoever holds
+the device already has them. Where the member cannot rotate a vault's key
+themselves, that vault enters the pending-rotation state (§8.3) until a member
+with Manage does it. The UI also recommends changing the passwords
+stored in those vaults. *(My call: per-device keys would make revocation
 finer, but they multiply the wraps and the complexity.)*
-- Phase 1 creates the account keys and the record formats. The org root and
-  the chain are exercised in Phase 4.
+
+Phase 1 creates the account keys, the vault-key wrap format and the vault log.
+The org root, the org log and their formats are designed and built in Phase 4,
+before any org data exists.
 
 ### 7.6 Recovery
 There is no recovery by default: a forgotten master password means that
@@ -293,13 +316,17 @@ Phase 4. It is off by default.
 ### 7.7 Memory and process hygiene
 - Secrets live in `Zeroizing`/`secrecy` wrappers and are wiped on drop.
 - At startup: `prctl(PR_SET_DUMPABLE, 0)` and `RLIMIT_CORE = 0`, so no core
-  dumps and no ptrace by other same-user processes. Secret buffers are
-  `mlock`ed where the OS allows it, with a warning if not.
+  dumps and no ptrace by other same-user processes. Memory is locked against swapping
+  only when the system's limit is unlimited. With a finite limit, locking future
+  allocations would make the 256 MiB Argon2 allocation fail and break unlock,
+  and locking only what is already mapped can crash the process when its stack
+  grows. In that case nothing is locked, and `mpass init` warns.
 - The master password is read from `/dev/tty` with no echo. It is never
   accepted as an argument, never read from an environment variable, and
   never logged.
-- Errors never include secret material. Decryption failures do not say
-  *which* check failed.
+- Errors never include secret material. Failures that depend on a secret do
+  not say *which* check failed. Integrity errors about public data (log entries,
+  hashes, rows) do, because that helps the user and reveals nothing.
 
 ## 8. Data model (designed for orgs from day one)
 
@@ -310,12 +337,15 @@ Member         id, org_id, display_name, x25519_pub, ed25519_pub,
 Role           id, org_id, name, position (hierarchy, like Discord),
                permissions: bitflags
 MemberRole     member_id, role_id                     (signed record)
-Vault          id, org_id (nullable = personal), encrypted name/description,
-               current_key_version
+Vault          id, org_id (nullable = personal), sealed metadata (name, deleted flag),
+               current_key_version, deleted
 VaultGrant     vault_id, subject (member | role), level (Read|Write|Manage)
-VaultKeyWrap   vault_id, key_version, member_id, hpke_ciphertext, signature
-Item           id, vault_id, revision, vault_key_version, sealed_item_key,
-               sealed_content, author_id, signature, created/updated time
+VaultKeyWrap   vault_id, key_version, member_id, recipient_x25519, level,
+               commitment, hpke_ciphertext, signer_id, signature
+Item           id, vault_id, revision, key_version, sealed_item_key,
+               sealed_content, author_id, created/updated time, deleted
+VaultLogEntry  vault_id, seq, signed entry (§7.4a); carries the signature for
+               every item and metadata change
 ```
 
 ### 8.1 Org-level permissions (bitflags on roles)
@@ -326,6 +356,11 @@ Item           id, vault_id, revision, vault_key_version, sealed_item_key,
 As in Discord, a member can only manage roles positioned *below* their own
 highest role, and can only grant permissions they themselves hold. The owner
 is above all roles.
+
+**Open for Phase 4:** assigning someone a role that carries vault grants gives
+them those vaults. Unlike Discord, `MANAGE_ROLES` alone should not be a way to
+read a vault the assigner cannot open. The proposal is that such an assignment
+stays pending until a member with Manage on that vault approves it.
 
 ### 8.2 Vault-level access
 A vault is granted to a role or to a member, at a level:
@@ -348,11 +383,13 @@ every client through the signatures in §7.4 and §7.5.
   cannot read the key.
 - **Removing someone from a vault or the org** rotates the vault key. Items
   written afterwards use the new key. Until the rotation happens, the vault
-  is in a *pending-rotation* state: clients refuse to write new items into
-  it, and the server rejects the removed member. Safety over convenience;
+  is in a *pending-rotation* state: clients refuse **every** sealed write to
+  it (new items, updates and metadata), and the server rejects the removed
+  member. Otherwise a password changed in response to the removal could be
+  sealed under a key that person still holds. Safety over convenience;
   *(my call)*. The removed person may still have
   copies of what they could already see, so the UI recommends changing those
-  passwords.
+  passwords once the rotation is done.
 
 ### 8.4 Phase 1 and local data
 In Phase 1, `mpass init` creates a local account and personal vaults
@@ -363,10 +400,12 @@ account keys. Personal vaults stay personal unless they are moved.
 
 ```
 mpass init                         create account + first vault
+mpass emergency-kit                show the Secret Key again, on the terminal only
 mpass vault list|create|rename|delete
 mpass add login|note [--vault V]   interactive prompts; password can be generated
 mpass list [--vault V] [QUERY]     titles/usernames/urls, never passwords
-mpass show ITEM [--reveal]         password masked unless --reveal
+mpass show ITEM [--reveal]         password, TOTP secret, notes and hidden fields masked
+                                   unless --reveal
 mpass get ITEM [FIELD] --copy      copy to clipboard, auto-clear after 30 s
 mpass edit ITEM | mpass rm ITEM
 mpass gen [--length N | --words N] [--no-symbols] ...
@@ -388,6 +427,11 @@ mpass passwd                       change master password (re-wraps account keys
   index on disk.
 - **Password generator:** random characters from the OS CSPRNG, or diceware
   passphrases from the EFF wordlist. Defaults: 20 characters / 6 words.
+- **Output:** terminal control and text-direction characters in anything read
+  from a vault are escaped before it is printed, because a shared vault can
+  hold hostile text.
+- **Backup:** copy the whole data directory while `mpass` is not running, and
+  restore it into an empty one. The copy includes the Secret Key.
 - **Data location:** `$XDG_DATA_HOME/maurus-pass/` with mode 0700 and the
   database at 0600. The app refuses to run if permissions are looser.
 
@@ -403,7 +447,15 @@ tampered file from bricking the app.
   receives anything equivalent to the password. TOTP/WebAuthn second factor.
 - **Server:** axum + PostgreSQL, TLS required, signed audit log of
   membership, role and grant changes.
-- **Sync:** row-level, last-writer-wins per item, revision-checked.
+- **Sync:** each vault log is append-only, and the server accepts an append only
+  if it extends the current head (compare-and-swap). A client that loses the
+  race fetches and verifies the winning entries, then re-signs its own change as
+  a new entry with the next revision. If both changed the same item, the user is
+  shown the conflict; nothing is dropped silently.
+- **Log anchors:** in an org vault every entry, from the first one, is anchored
+  to the org log. A personal vault that moves to an org needs anchors from the
+  move onward, and later entries without one are refused. Otherwise a revoked author could
+  keep using the old format.
 
 ## 11. Engineering process
 
@@ -421,7 +473,8 @@ tampered file from bricking the app.
   commit lands. The commit message carries `Reviewed-by:` trailers naming
   both reviews. Safety findings beat UX findings.
 - **CI (GitHub Actions):** `cargo fmt --check`, `clippy -D warnings`,
-  `cargo test`, `cargo deny check` (licenses + advisories), on every push.
+  `cargo test`, a release build and `cargo deny check` (licenses + advisories),
+  on every push.
 - **Branches:** work on a feature branch, push, and merge to `main` after
   review. Pull requests are opened only when the user asks for them.
 
