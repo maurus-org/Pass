@@ -109,10 +109,11 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
     - `Key32::random() -> Key32`
     - `Key32::from_bytes([u8; 32]) -> Key32`
     - `fn expose(&self) -> &[u8; 32]`
-  - `pub fn aad(label: &str, parts: &[&[u8]]) -> Vec<u8>`
-  - `pub fn seal(key: &Key32, aad: &[u8], plaintext: &[u8]) -> Vec<u8>`
+  - `pub fn aad(label: &str, parts: &[&[u8]]) -> Aad` (newtype, private field; the only way to build AAD)
+  - `pub fn seal(key: &Key32, aad: &Aad, plaintext: &[u8]) -> Vec<u8>`
     - Output is `nonce(24) || ciphertext+tag`, with an XChaCha20-Poly1305 random nonce.
-  - `pub fn open(key: &Key32, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError>`
+  - `pub fn open(key: &Key32, aad: &Aad, sealed: &[u8]) -> Result<SecretBytes, CryptoError>`
+  - `pub struct SecretBytes` — redacted Debug, no Clone/PartialEq, `expose() -> &[u8]`, Zeroize + ZeroizeOnDrop
 
 - [ ] **Step 1: Write the failing tests** in `aead.rs`:
   - `seal_open_roundtrip`
@@ -223,7 +224,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - `pub fn seal_item_key(vk: &VaultKey, vault_id, item_id, ik: &ItemKey) -> Vec<u8>`
   - `pub fn open_item_key(vk, vault_id, item_id, sealed) -> Result<ItemKey, CryptoError>`
   - `pub fn seal_content(ik, vault_id, item_id, revision: u64, plaintext: &[u8]) -> Vec<u8>`
-  - `pub fn open_content(ik, vault_id, item_id, revision, sealed) -> Result<Zeroizing<Vec<u8>>, CryptoError>`
+  - `pub fn open_content(ik, vault_id, item_id, revision, sealed) -> Result<SecretBytes, CryptoError>`
   - `pub fn seal_vault_meta(vk, vault_id, plaintext) -> Vec<u8>` / `open_vault_meta(...)`
 - **Padding** (`padding.rs`): plaintext becomes `u32 BE length || data || zeros`. The total is padded to the next power of two, at least 256 and at most 65536. Beyond that it is padded to the next multiple of 65536. Unpad rejects a length larger than the buffer.
 
