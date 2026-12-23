@@ -188,8 +188,8 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - `fn seal(&self, kek: &Key32, account_id: &[u8; 16]) -> Vec<u8>`
     - Serializes the 64 secret bytes and seals them with AAD `aad("maurus/account-keys/v1", &[account_id])`.
   - `AccountKeys::unseal(kek, account_id, &[u8]) -> Result<AccountKeys, CryptoError>`
-  - `fn sign(&self, msg: &[u8]) -> [u8; 64]`
-  - `pub fn verify(signer: &PublicIdentity, msg: &[u8], sig: &[u8; 64]) -> Result<(), CryptoError>`
+  - `fn sign(&self, label: &str, parts: &[&[u8]]) -> [u8; 64]` — signs `aad(label, parts)` bytes; label must start with `maurus/sig/` (Task 4 review ruling: domain-separated signatures, no raw-bytes API)
+  - `pub fn verify(signer: &PublicIdentity, label: &str, parts: &[&[u8]], sig: &[u8; 64]) -> Result<(), CryptoError>` — `verify_strict`, and rejects non-canonical or torsioned Ed25519 keys
     - Uses `verify_strict`.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -218,8 +218,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
     - `info = aad("maurus/vault-key-wrap/v1", &[vault_id, member_id, &version.to_be_bytes()])`
     - Output: `encapped_key(32) || ciphertext`.
   - `VaultKey::unwrap(me: &AccountKeys, vault_id, member_id, version: u32, wrapped: &[u8]) -> Result<VaultKey, CryptoError>`
-  - `pub fn wrap_signing_bytes(vault_id, version, member_id, level: u8, wrapped: &[u8]) -> Vec<u8>`
-    - Builds `aad("maurus/vault-key-grant/v1", ...)`. These are the bytes the granter signs (spec §7.3).
+  - `pub const GRANT_SIG_LABEL: &str = "maurus/sig/vault-key-grant/v1"` and `pub fn grant_sig_parts(vault_id, version_be: &[u8;4], member_id, level: &[u8;1], wrapped: &[u8]) -> [&[u8]; 5]` (or equivalent) — the label and parts the granter passes to `sign`/`verify` (spec §7.3).
   - `pub struct ItemKey` — wraps a `Key32`.
   - `pub fn seal_item_key(vk: &VaultKey, vault_id, item_id, ik: &ItemKey) -> Vec<u8>`
   - `pub fn open_item_key(vk, vault_id, item_id, sealed) -> Result<ItemKey, CryptoError>`
@@ -289,8 +288,8 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 - Produces:
   - `pub enum Op { Create = 1, Update = 2, Delete = 3 }`
   - `pub struct LogEntry { pub vault_id: VaultId, pub seq: u64, pub prev_hash: [u8; 32], pub op: Op, pub item_id: ItemId, pub revision: u64, pub content_hash: [u8; 32], pub author: AccountId, pub signature: [u8; 64] }`
-  - `fn signing_bytes(&self) -> Vec<u8>`
-    - `aad("maurus/vault-log/v1", ...)` over every field except `signature`.
+  - Signature: `sign("maurus/sig/vault-log/v1", parts)` where parts = every field except `signature`, each as fixed-width big-endian bytes.
+  - `fn signing_bytes(&self) -> Vec<u8>` = `aad("maurus/sig/vault-log/v1", parts).as_bytes()` (used for the hash).
   - `fn hash(&self) -> [u8; 32]`
     - SHA-256 of the signing bytes plus the signature.
   - `LogEntry::new_signed(prev: Option<&LogEntry>, vault_id, op, item_id, revision, content_hash, author: AccountId, keys: &AccountKeys) -> LogEntry`
