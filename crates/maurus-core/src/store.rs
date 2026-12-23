@@ -1,0 +1,1346 @@
+//! The local SQLite database: typed rows of ciphertext, public keys, hashes
+//! and ids.
+//!
+//! The store does no cryptography and verifies no signature. Everything read
+//! from it is untrusted until the caller has checked it.
+//!
+//! All access goes through [`Store::tx`], which takes the write lock when it
+//! begins. So what one transaction reads cannot change before it commits, and
+//! two processes cannot both append the same log entry.
+
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use maurus_crypto::KdfParams;
+use rusqlite::config::DbConfig;
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Params, Row, Transaction,
+    TransactionBehavior, params,
+};
+
+use crate::datadir::check_private_file;
+use crate::{AccountId, CoreError, Id, ItemId, Level, VaultId};
+
+const MIGRATION: &str = include_str!("migrations/0001_init.sql");
+/// The `meta.schema_version` this build reads and writes.
+const SCHEMA_VERSION: [u8; 4] = 1u32.to_be_bytes();
+/// "MPS1", as set by the migration.
+const APPLICATION_ID: i64 = 0x4D50_5331;
+const ABORTED: CoreError = CoreError::Integrity("transaction aborted");
+const ALL_ITEMS: &str = "SELECT id, vault_id, revision, key_version, sealed_item_key,
+        sealed_content, author_id, created, updated, deleted
+    FROM items ORDER BY id";
+const VAULT_ITEMS: &str = "SELECT id, vault_id, revision, key_version, sealed_item_key,
+        sealed_content, author_id, created, updated, deleted
+    FROM items WHERE vault_id = ?1 ORDER BY id";
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
+const NOT_A_VAULT: CoreError =
+    CoreError::Integrity("database is corrupt or not a Maurus Pass vault");
+const MALFORMED: CoreError = CoreError::Integrity("database holds a malformed value");
+
+/// The local account. There is at most one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRow {
+    /// The account.
+    pub id: AccountId,
+    /// Argon2id cost. Returned as stored: not validated here.
+    pub kdf: KdfParams,
+    /// Argon2id salt.
+    pub salt: [u8; 16],
+    /// The sealed private keys.
+    pub sealed_keys: Vec<u8>,
+    /// X25519 public key.
+    pub x25519_pub: [u8; 32],
+    /// Ed25519 public key.
+    pub ed25519_pub: [u8; 32],
+}
+
+/// A vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultRow {
+    /// The vault.
+    pub id: VaultId,
+    /// Sealed name and description.
+    pub sealed_meta: Vec<u8>,
+    /// The latest vault key version.
+    pub current_key_version: u32,
+    /// Whether the vault is deleted.
+    pub deleted: bool,
+}
+
+/// One vault key version, wrapped to one member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrapRow {
+    /// The vault.
+    pub vault_id: VaultId,
+    /// The vault key version.
+    pub key_version: u32,
+    /// The member who can unwrap it.
+    pub member_id: AccountId,
+    /// The member's X25519 public key at the time of the grant.
+    pub recipient_x25519: [u8; 32],
+    /// The access granted.
+    pub level: Level,
+    /// The vault key's public commitment.
+    pub commitment: [u8; 32],
+    /// The HPKE-wrapped vault key.
+    pub wrapped: Vec<u8>,
+    /// The account that signed the grant.
+    pub signer_id: AccountId,
+    /// The grant signature.
+    pub signature: [u8; 64],
+}
+
+/// The latest revision of an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemRow {
+    /// The item.
+    pub id: ItemId,
+    /// The vault that holds it.
+    pub vault_id: VaultId,
+    /// From 1.
+    pub revision: u64,
+    /// The vault key version that seals the item key.
+    pub key_version: u32,
+    /// The item key, sealed with the vault key.
+    pub sealed_item_key: Vec<u8>,
+    /// The content, sealed with the item key.
+    pub sealed_content: Vec<u8>,
+    /// Who wrote this revision.
+    pub author_id: AccountId,
+    /// Creation time, as given by the caller.
+    pub created: i64,
+    /// Time of this revision, as given by the caller.
+    pub updated: i64,
+    /// Whether the item is deleted.
+    pub deleted: bool,
+}
+
+/// The newest log head seen for a vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadRow {
+    /// Number of entries in the log.
+    pub len: u64,
+    /// Hash of the last one.
+    pub head: [u8; 32],
+}
+
+/// An open database.
+#[derive(Debug)]
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Creates a new database at `path` with mode 0600. The directory must
+    /// exist.
+    ///
+    /// # Errors
+    /// [`CoreError::Io`] if `path`, or a journal file left over next to it,
+    /// already exists, or if the file cannot be created. A failed call leaves
+    /// no file behind.
+    pub fn create(path: &Path) -> Result<Store, CoreError> {
+        for existing in
+            std::iter::once(path.to_owned()).chain(side_files(path, &["-wal", "-shm", "-journal"]))
+        {
+            if fs::symlink_metadata(&existing).is_ok() {
+                return Err(CoreError::Io(format!(
+                    "{} already exists",
+                    existing.display()
+                )));
+            }
+        }
+        // The file is made private before SQLite sees it. `create_new` fails
+        // on anything already there, a dangling symlink included.
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|error| io_error(&error, path))?;
+
+        // Closed before SQLite opens the file: closing a descriptor later
+        // would drop SQLite's locks.
+        let created = make_private(file, path).and_then(|()| {
+            let mut conn = connect(path, OpenFlags::SQLITE_OPEN_CREATE)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_error)?;
+            tx.execute_batch(MIGRATION).map_err(db_error)?;
+            tx.commit().map_err(db_error)?;
+            Store::finish(conn, path)
+        });
+        if created.is_err() {
+            // Best effort; the first error is the one to report.
+            let _ = fs::remove_file(path);
+            for file in side_files(path, &["-wal", "-shm", "-journal"]) {
+                let _ = fs::remove_file(file);
+            }
+        }
+        created
+    }
+
+    /// Opens an existing database. It is never created, and a file that is
+    /// rejected is not written to.
+    ///
+    /// The file is untrusted. Before anything of it is queried, its
+    /// application id must be ours and its schema exactly the one this build
+    /// creates, so that no virtual table, view or expression from the file is
+    /// ever run.
+    ///
+    /// Check the data directory first ([`crate::DataDir::check_permissions`])
+    /// and pass the path it gives: this does not look at the directories.
+    ///
+    /// # Errors
+    /// [`CoreError::NotFound`] if there is no file, [`CoreError::Integrity`]
+    /// if it is corrupt, not a Maurus Pass database or of another schema
+    /// version; [`CoreError::Io`] if it is not a private regular file with one
+    /// name, a rollback journal lies next to it, or it cannot be read;
+    /// [`CoreError::Busy`].
+    pub fn open(path: &Path) -> Result<Store, CoreError> {
+        let meta = fs::symlink_metadata(path).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => CoreError::NotFound,
+            _ => io_error(&error, path),
+        })?;
+        check_private_file(path, &meta, rustix::process::geteuid().as_raw())?;
+        // The database is always in WAL mode once it is complete, so a journal
+        // is left from a failed creation or was planted. SQLite would replay
+        // it into the file before any check.
+        for journal in side_files(path, &["-journal"]) {
+            if fs::symlink_metadata(&journal).is_ok() {
+                return Err(CoreError::Io(format!(
+                    "unexpected journal {}: move it away",
+                    journal.display()
+                )));
+            }
+        }
+        let conn = connect(path, OpenFlags::empty())?;
+        // Only reads until the file has passed every check, and closing a
+        // rejected file must not fold its WAL into it either.
+        let checkpoint_on_close = |on: bool| {
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, !on)
+                .map_err(db_error)
+        };
+        checkpoint_on_close(false)?;
+
+        let application_id: i64 = conn
+            .pragma_query_value(None, "application_id", |row| row.get(0))
+            .map_err(db_error)?;
+        if application_id != APPLICATION_ID || schema(&conn)? != expected_schema()? {
+            return Err(NOT_A_VAULT);
+        }
+        // Finds truncation and damaged pages now, not halfway through a write.
+        let check: String = conn
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .map_err(db_error)?;
+        if check != "ok" {
+            return Err(NOT_A_VAULT);
+        }
+        let version: Vec<u8> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => NOT_A_VAULT,
+                error => db_error(error),
+            })?;
+        if version != SCHEMA_VERSION {
+            return Err(CoreError::Integrity("unsupported database schema version"));
+        }
+        checkpoint_on_close(true)?;
+        Store::finish(conn, path)
+    }
+
+    /// Switches to the write-ahead log. SQLite gives its files the mode of the
+    /// database file, so they are private without a `chmod` by path.
+    fn finish(conn: Connection, path: &Path) -> Result<Store, CoreError> {
+        let mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
+            .map_err(db_error)?;
+        if mode != "wal" {
+            return Err(CoreError::Io(format!(
+                "cannot use a write-ahead log for {}",
+                path.display()
+            )));
+        }
+        Ok(Store { conn })
+    }
+
+    /// Runs `f` in one transaction, holding the write lock from the start.
+    /// Commits if `f` returns `Ok`, else rolls back. Pass every error from
+    /// [`Tx`] on with `?`.
+    ///
+    /// # Errors
+    /// What `f` returns; [`CoreError::Busy`] if the lock stays taken for five
+    /// seconds; [`CoreError::Io`] if the commit fails;
+    /// [`CoreError::Integrity`] if SQLite rolled the transaction back on its
+    /// own and `f` carried on.
+    pub fn tx<T>(
+        &mut self,
+        f: impl FnOnce(&Tx<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let tx = Tx(self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?);
+        // Dropping the transaction on an early return rolls it back.
+        let value = f(&tx)?;
+        tx.live()?;
+        tx.0.commit().map_err(db_error)?;
+        Ok(value)
+    }
+}
+
+/// The rows of the database, inside a transaction of [`Store::tx`].
+///
+/// `get_*` returns `None` for a missing row. `list_*` includes deleted rows.
+/// `put_*` inserts a row or replaces the one with the same key.
+///
+/// Every method fails with [`CoreError::Integrity`] if a stored value is
+/// malformed or a constraint would be broken, [`CoreError::InvalidInput`] if
+/// an integer does not fit the database, and [`CoreError::Io`] or
+/// [`CoreError::Busy`] if the database cannot be used.
+pub struct Tx<'conn>(Transaction<'conn>);
+
+impl Tx<'_> {
+    /// Stores the account.
+    ///
+    /// # Errors
+    /// [`CoreError::Integrity`] if another account is stored.
+    pub fn put_account(&self, row: &AccountRow) -> Result<(), CoreError> {
+        if self.get_account()?.is_some_and(|old| old.id != row.id) {
+            return Err(CoreError::Integrity(
+                "database already holds another account",
+            ));
+        }
+        self.execute(
+            "INSERT INTO account
+                 (id, kdf_m, kdf_t, kdf_p, salt, sealed_keys, x25519_pub, ed25519_pub)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (id) DO UPDATE SET
+                 kdf_m = excluded.kdf_m, kdf_t = excluded.kdf_t, kdf_p = excluded.kdf_p,
+                 salt = excluded.salt, sealed_keys = excluded.sealed_keys,
+                 x25519_pub = excluded.x25519_pub, ed25519_pub = excluded.ed25519_pub",
+            params![
+                row.id.0,
+                row.kdf.m_kib,
+                row.kdf.t,
+                row.kdf.p,
+                row.salt,
+                row.sealed_keys,
+                row.x25519_pub,
+                row.ed25519_pub,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The account.
+    ///
+    /// # Errors
+    /// [`CoreError::Integrity`] if there is more than one.
+    pub fn get_account(&self) -> Result<Option<AccountRow>, CoreError> {
+        let mut rows = self.list(
+            "SELECT id, kdf_m, kdf_t, kdf_p, salt, sealed_keys, x25519_pub, ed25519_pub
+             FROM account LIMIT 2",
+            [],
+            |row| {
+                Ok(AccountRow {
+                    id: id(row, 0)?,
+                    kdf: KdfParams {
+                        m_kib: row.get(1)?,
+                        t: row.get(2)?,
+                        p: row.get(3)?,
+                    },
+                    salt: row.get(4)?,
+                    sealed_keys: row.get(5)?,
+                    x25519_pub: row.get(6)?,
+                    ed25519_pub: row.get(7)?,
+                })
+            },
+        )?;
+        if rows.len() > 1 {
+            return Err(CoreError::Integrity("database holds more than one account"));
+        }
+        Ok(rows.pop())
+    }
+
+    /// Stores a vault.
+    pub fn put_vault(&self, row: &VaultRow) -> Result<(), CoreError> {
+        self.execute(
+            "INSERT INTO vaults (id, sealed_meta, current_key_version, deleted)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET
+                 sealed_meta = excluded.sealed_meta,
+                 current_key_version = excluded.current_key_version,
+                 deleted = excluded.deleted",
+            params![
+                row.id.0,
+                row.sealed_meta,
+                row.current_key_version,
+                row.deleted
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// One vault, deleted or not.
+    pub fn get_vault(&self, vault: VaultId) -> Result<Option<VaultRow>, CoreError> {
+        self.get(
+            "SELECT id, sealed_meta, current_key_version, deleted FROM vaults WHERE id = ?1",
+            params![vault.0],
+            vault_row,
+        )
+    }
+
+    /// All vaults, ordered by id.
+    pub fn list_vaults(&self) -> Result<Vec<VaultRow>, CoreError> {
+        self.list(
+            "SELECT id, sealed_meta, current_key_version, deleted FROM vaults ORDER BY id",
+            [],
+            vault_row,
+        )
+    }
+
+    /// Marks a vault deleted. Nothing is removed, and its items are not touched.
+    ///
+    /// # Errors
+    /// [`CoreError::NotFound`] if there is no such vault.
+    pub fn delete_vault(&self, vault: VaultId) -> Result<(), CoreError> {
+        let changed = self.execute(
+            "UPDATE vaults SET deleted = 1 WHERE id = ?1",
+            params![vault.0],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Stores a wrapped vault key. The vault must be stored already.
+    pub fn put_wrap(&self, row: &WrapRow) -> Result<(), CoreError> {
+        self.execute(
+            "INSERT INTO vault_key_wraps
+                 (vault_id, key_version, member_id, recipient_x25519, level,
+                  commitment, wrapped, signer_id, signature)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (vault_id, key_version, member_id) DO UPDATE SET
+                 recipient_x25519 = excluded.recipient_x25519, level = excluded.level,
+                 commitment = excluded.commitment, wrapped = excluded.wrapped,
+                 signer_id = excluded.signer_id, signature = excluded.signature",
+            params![
+                row.vault_id.0,
+                row.key_version,
+                row.member_id.0,
+                row.recipient_x25519,
+                row.level.as_u8(),
+                row.commitment,
+                row.wrapped,
+                row.signer_id.0,
+                row.signature,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// One member's wrap of one key version.
+    pub fn get_wrap(
+        &self,
+        vault: VaultId,
+        key_version: u32,
+        member: AccountId,
+    ) -> Result<Option<WrapRow>, CoreError> {
+        self.get(
+            "SELECT vault_id, key_version, member_id, recipient_x25519, level,
+                    commitment, wrapped, signer_id, signature
+             FROM vault_key_wraps
+             WHERE vault_id = ?1 AND key_version = ?2 AND member_id = ?3",
+            params![vault.0, key_version, member.0],
+            wrap_row,
+        )
+    }
+
+    /// Every wrap of a vault, ordered by key version then member.
+    pub fn list_wraps(&self, vault: VaultId) -> Result<Vec<WrapRow>, CoreError> {
+        self.list(
+            "SELECT vault_id, key_version, member_id, recipient_x25519, level,
+                    commitment, wrapped, signer_id, signature
+             FROM vault_key_wraps WHERE vault_id = ?1 ORDER BY key_version, member_id",
+            params![vault.0],
+            wrap_row,
+        )
+    }
+
+    /// Stores an item. Its vault must be stored already.
+    pub fn put_item(&self, row: &ItemRow) -> Result<(), CoreError> {
+        self.execute(
+            "INSERT INTO items
+                 (id, vault_id, revision, key_version, sealed_item_key, sealed_content,
+                  author_id, created, updated, deleted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (id) DO UPDATE SET
+                 vault_id = excluded.vault_id, revision = excluded.revision,
+                 key_version = excluded.key_version,
+                 sealed_item_key = excluded.sealed_item_key,
+                 sealed_content = excluded.sealed_content, author_id = excluded.author_id,
+                 created = excluded.created, updated = excluded.updated,
+                 deleted = excluded.deleted",
+            params![
+                row.id.0,
+                row.vault_id.0,
+                to_int(row.revision)?,
+                row.key_version,
+                row.sealed_item_key,
+                row.sealed_content,
+                row.author_id.0,
+                row.created,
+                row.updated,
+                row.deleted,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// One item, deleted or not.
+    pub fn get_item(&self, item: ItemId) -> Result<Option<ItemRow>, CoreError> {
+        self.get(
+            "SELECT id, vault_id, revision, key_version, sealed_item_key, sealed_content,
+                    author_id, created, updated, deleted
+             FROM items WHERE id = ?1",
+            params![item.0],
+            item_row,
+        )
+    }
+
+    /// The items of `vault`, or of every vault, ordered by id.
+    pub fn list_items(&self, vault: Option<VaultId>) -> Result<Vec<ItemRow>, CoreError> {
+        match vault {
+            Some(vault) => self.list(VAULT_ITEMS, params![vault.0], item_row),
+            None => self.list(ALL_ITEMS, [], item_row),
+        }
+    }
+
+    /// Adds the log entry at `seq`. Entries are never replaced.
+    ///
+    /// # Errors
+    /// [`CoreError::Integrity`] if the vault has an entry at `seq`.
+    pub fn append_log(&self, vault: VaultId, seq: u64, entry: &[u8]) -> Result<(), CoreError> {
+        self.execute(
+            "INSERT INTO vault_log (vault_id, seq, entry) VALUES (?1, ?2, ?3)",
+            params![vault.0, to_int(seq)?, entry],
+        )?;
+        Ok(())
+    }
+
+    /// The log entries of a vault, ordered by `seq`. Gaps are for
+    /// [`crate::verify_chain`] to find.
+    pub fn load_log(&self, vault: VaultId) -> Result<Vec<Vec<u8>>, CoreError> {
+        self.list(
+            "SELECT entry FROM vault_log WHERE vault_id = ?1 ORDER BY seq",
+            params![vault.0],
+            |row| row.get(0),
+        )
+    }
+
+    /// The stored log head of a vault.
+    pub fn get_head(&self, vault: VaultId) -> Result<Option<HeadRow>, CoreError> {
+        self.get(
+            "SELECT len, head FROM vault_heads WHERE vault_id = ?1",
+            params![vault.0],
+            |row| {
+                Ok(HeadRow {
+                    len: unsigned(row, 0)?,
+                    head: row.get(1)?,
+                })
+            },
+        )
+    }
+
+    /// Stores the log head of a vault. Whether it extends the old one is for
+    /// the caller to check.
+    pub fn put_head(&self, vault: VaultId, len: u64, head: &[u8; 32]) -> Result<(), CoreError> {
+        self.execute(
+            "INSERT INTO vault_heads (vault_id, len, head) VALUES (?1, ?2, ?3)
+             ON CONFLICT (vault_id) DO UPDATE SET len = excluded.len, head = excluded.head",
+            params![vault.0, to_int(len)?, head],
+        )?;
+        Ok(())
+    }
+
+    /// Fails if SQLite has rolled the transaction back, as it may after some
+    /// errors. A statement run then would commit on its own.
+    fn live(&self) -> Result<(), CoreError> {
+        if self.0.is_autocommit() {
+            Err(ABORTED)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Runs one statement and returns the number of rows changed. `sql` is
+    /// always a constant: values go in as parameters.
+    fn execute(&self, sql: &'static str, params: impl Params) -> Result<usize, CoreError> {
+        self.live()?;
+        self.0.execute(sql, params).map_err(db_error)
+    }
+
+    fn get<T>(
+        &self,
+        sql: &'static str,
+        params: impl Params,
+        read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>, CoreError> {
+        self.live()?;
+        self.0
+            .query_row(sql, params, read)
+            .optional()
+            .map_err(db_error)
+    }
+
+    fn list<T>(
+        &self,
+        sql: &'static str,
+        params: impl Params,
+        read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, CoreError> {
+        self.live()?;
+        let mut statement = self.0.prepare(sql).map_err(db_error)?;
+        let rows = statement.query_map(params, read).map_err(db_error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+    }
+}
+
+fn id(row: &Row<'_>, column: usize) -> rusqlite::Result<Id> {
+    row.get(column).map(Id)
+}
+
+fn unsigned(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(column)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+}
+
+fn vault_row(row: &Row<'_>) -> rusqlite::Result<VaultRow> {
+    Ok(VaultRow {
+        id: id(row, 0)?,
+        sealed_meta: row.get(1)?,
+        current_key_version: row.get(2)?,
+        deleted: row.get(3)?,
+    })
+}
+
+fn wrap_row(row: &Row<'_>) -> rusqlite::Result<WrapRow> {
+    let level: u8 = row.get(4)?;
+    Ok(WrapRow {
+        vault_id: id(row, 0)?,
+        key_version: row.get(1)?,
+        member_id: id(row, 2)?,
+        recipient_x25519: row.get(3)?,
+        level: Level::from_u8(level)
+            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(4, level.into()))?,
+        commitment: row.get(5)?,
+        wrapped: row.get(6)?,
+        signer_id: id(row, 7)?,
+        signature: row.get(8)?,
+    })
+}
+
+fn item_row(row: &Row<'_>) -> rusqlite::Result<ItemRow> {
+    Ok(ItemRow {
+        id: id(row, 0)?,
+        vault_id: id(row, 1)?,
+        revision: unsigned(row, 2)?,
+        key_version: row.get(3)?,
+        sealed_item_key: row.get(4)?,
+        sealed_content: row.get(5)?,
+        author_id: id(row, 6)?,
+        created: row.get(7)?,
+        updated: row.get(8)?,
+        deleted: row.get(9)?,
+    })
+}
+
+fn to_int(value: u64) -> Result<i64, CoreError> {
+    i64::try_from(value).map_err(|_| CoreError::InvalidInput("number out of range"))
+}
+
+/// Opens a connection to an existing file and hardens it. Writes nothing.
+fn connect(path: &Path, extra: OpenFlags) -> Result<Connection, CoreError> {
+    // The bundled SQLite is built to read `file:` names as URIs whatever the
+    // flags say. An absolute path never starts that way. Resolving the parent
+    // also lets NOFOLLOW reject a symlinked database without rejecting a
+    // symlink higher up the path.
+    let name = path
+        .file_name()
+        .ok_or_else(|| CoreError::Io(format!("{} does not name a file", path.display())))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let path = fs::canonicalize(parent)
+        .map_err(|error| io_error(&error, parent))?
+        .join(name);
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW
+        | extra;
+    let conn = Connection::open_with_flags(path, flags).map_err(db_error)?;
+    harden(&conn)?;
+    Ok(conn)
+}
+
+/// The settings of every connection. Writes nothing.
+fn harden(conn: &Connection) -> Result<(), CoreError> {
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(db_error)?;
+    // The schema has no triggers or views, so none in the file may run.
+    for (option, on) in [
+        (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
+        (DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false),
+        (DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false),
+    ] {
+        conn.set_db_config(option, on).map_err(db_error)?;
+    }
+    for (pragma, value) in [
+        ("trusted_schema", "OFF"),
+        ("cell_size_check", "ON"),
+        ("foreign_keys", "ON"),
+        ("secure_delete", "ON"),
+        ("synchronous", "FULL"),
+        // Truncates the WAL when it is reset, so old rows do not sit in it.
+        ("journal_size_limit", "0"),
+    ] {
+        conn.pragma_update(None, pragma, value).map_err(db_error)?;
+    }
+    Ok(())
+}
+
+/// One row of `sqlite_schema`: type, name, table and SQL.
+type SchemaRow = (String, String, String, Option<String>);
+
+/// The schema of the database. Reading it parses the `CREATE` statements but
+/// runs nothing in them.
+fn schema(conn: &Connection) -> Result<Vec<SchemaRow>, CoreError> {
+    let mut statement = conn
+        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name, type")
+        .map_err(db_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .map_err(db_error)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+}
+
+/// The schema the migration creates, from a fresh database in memory.
+fn expected_schema() -> Result<Vec<SchemaRow>, CoreError> {
+    let conn = Connection::open_in_memory().map_err(db_error)?;
+    harden(&conn)?;
+    conn.execute_batch(MIGRATION).map_err(db_error)?;
+    schema(&conn)
+}
+
+/// `path` with each suffix appended.
+fn side_files<'a>(path: &'a Path, suffixes: &'a [&str]) -> impl Iterator<Item = PathBuf> + 'a {
+    suffixes.iter().map(move |suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    })
+}
+
+/// Sets the mode of a newly created file, whatever the umask, and checks it.
+fn make_private(file: File, path: &Path) -> Result<(), CoreError> {
+    file.set_permissions(Permissions::from_mode(0o600))
+        .map_err(|error| io_error(&error, path))?;
+    let meta = file.metadata().map_err(|error| io_error(&error, path))?;
+    check_private_file(path, &meta, rustix::process::geteuid().as_raw())
+}
+
+pub(crate) fn io_error(error: &std::io::Error, path: &Path) -> CoreError {
+    CoreError::Io(format!("{}: {}", error.kind(), path.display()))
+}
+
+/// Keeps SQLite's own message out: it can quote stored values.
+fn db_error(error: rusqlite::Error) -> CoreError {
+    use rusqlite::Error;
+
+    match error {
+        Error::SqliteFailure(failure, _) => match failure.code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => CoreError::Busy,
+            // The statements are constants, so a plain SQL error means the
+            // tables are not the ones this build created.
+            ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt | ErrorCode::Unknown => {
+                NOT_A_VAULT
+            }
+            ErrorCode::ConstraintViolation => CoreError::Integrity("database constraint violated"),
+            _ => CoreError::Io(format!("database error {}", failure.extended_code)),
+        },
+        Error::FromSqlConversionFailure(..)
+        | Error::IntegralValueOutOfRange(..)
+        | Error::InvalidColumnType(..)
+        | Error::Utf8Error(..) => MALFORMED,
+        Error::SqlInputError { .. } => NOT_A_VAULT,
+        _ => CoreError::Io("database error".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn temp_db() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("vault.db");
+        (tmp, path)
+    }
+
+    fn write_private(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn vault(id: Id) -> VaultRow {
+        VaultRow {
+            id,
+            sealed_meta: vec![1, 2, 3],
+            current_key_version: 1,
+            deleted: false,
+        }
+    }
+
+    fn item(id: Id, vault_id: Id) -> ItemRow {
+        ItemRow {
+            id,
+            vault_id,
+            revision: 1,
+            key_version: 1,
+            sealed_item_key: vec![4; 72],
+            sealed_content: vec![5; 100],
+            author_id: Id([9; 16]),
+            created: 10,
+            updated: 11,
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn create_refuses_existing_file() {
+        let (tmp, path) = temp_db();
+        write_private(&path, b"keep me");
+        assert!(matches!(Store::create(&path), Err(CoreError::Io(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"keep me");
+
+        // A dangling symlink must not be written through.
+        let link = tmp.path().join("link.db");
+        let target = tmp.path().join("target.db");
+        symlink(&target, &link).unwrap();
+        assert!(Store::create(&link).is_err());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn create_refuses_leftover_side_files() {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let (tmp, path) = temp_db();
+            write_private(&tmp.path().join(format!("vault.db{suffix}")), b"old");
+            assert!(matches!(Store::create(&path), Err(CoreError::Io(_))));
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn open_refuses_missing_file() {
+        let (_tmp, path) = temp_db();
+        assert!(matches!(Store::open(&path), Err(CoreError::NotFound)));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn open_refuses_symlink() {
+        let (tmp, path) = temp_db();
+        drop(Store::create(&path).unwrap());
+        let link = tmp.path().join("link.db");
+        symlink(&path, &link).unwrap();
+        assert!(Store::open(&link).is_err());
+    }
+
+    #[test]
+    fn open_rejects_corrupt_db() {
+        let (_tmp, path) = temp_db();
+        write_private(&path, &[0xAB; 4096]);
+        assert!(matches!(Store::open(&path), Err(CoreError::Integrity(_))));
+        assert_eq!(fs::read(&path).unwrap(), [0xAB; 4096]);
+    }
+
+    #[test]
+    fn open_rejects_empty_file_and_does_not_initialise_it() {
+        let (_tmp, path) = temp_db();
+        write_private(&path, b"");
+        assert!(matches!(Store::open(&path), Err(CoreError::Integrity(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"");
+    }
+
+    #[test]
+    fn open_rejects_truncated_db_and_leaves_it() {
+        let (_tmp, path) = temp_db();
+        let mut store = Store::create(&path).unwrap();
+        let vault_id = Id([1; 16]);
+        store
+            .tx(|tx| (0..64).try_for_each(|seq| tx.append_log(vault_id, seq, &[7; 1024])))
+            .unwrap();
+        drop(store);
+        let bytes = fs::read(&path).unwrap();
+        for len in [100, 4096, bytes.len() / 2, bytes.len() - 4096] {
+            write_private(&path, &bytes[..len]);
+            assert!(
+                matches!(Store::open(&path), Err(CoreError::Integrity(_))),
+                "{len}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes[..len], "{len}");
+        }
+    }
+
+    #[test]
+    fn open_rejects_a_database_of_something_else() {
+        let (_tmp, path) = temp_db();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE notes (text TEXT);")
+            .unwrap();
+        drop(conn);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(Store::open(&path), Err(CoreError::Integrity(_))));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    /// A database built by someone else: `sql`, with our application id and
+    /// the right version row, then opened.
+    fn open_crafted(sql: &str) {
+        let (_tmp, path) = temp_db();
+        write_private(&path, b"");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(sql).unwrap();
+        drop(conn);
+        let before = fs::read(&path).unwrap();
+        assert!(
+            matches!(Store::open(&path), Err(e) if e == NOT_A_VAULT),
+            "{sql}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before, "{sql}");
+    }
+
+    /// The migration with one change.
+    fn altered(from: &str, to: &str) -> String {
+        assert!(MIGRATION.contains(from), "{from}");
+        MIGRATION.replacen(from, to, 1)
+    }
+
+    #[test]
+    fn open_rejects_fts5_meta_table() {
+        open_crafted(
+            "PRAGMA application_id = 1297109809;
+             CREATE VIRTUAL TABLE meta USING fts5(key, value);
+             INSERT INTO meta VALUES ('schema_version', x'00000001');",
+        );
+    }
+
+    #[test]
+    fn open_rejects_extra_table() {
+        for extra in [
+            "CREATE TABLE more (a)",
+            "CREATE VIRTUAL TABLE t3 USING fts4(a)",
+            "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1)",
+            "CREATE VIEW v AS SELECT 1",
+            "CREATE INDEX extra ON items (lower(hex(sealed_content)))",
+            "CREATE TRIGGER t AFTER INSERT ON items BEGIN SELECT 1; END",
+        ] {
+            open_crafted(&format!("{MIGRATION}{extra};"));
+        }
+    }
+
+    #[test]
+    fn open_rejects_altered_column() {
+        open_crafted(&altered("sealed_keys BLOB NOT NULL", "sealed_keys BLOB"));
+        open_crafted(&altered("CHECK (level IN (1, 2, 3))", ""));
+        open_crafted(&altered(
+            "CREATE INDEX items_by_vault ON items (vault_id, id);",
+            "",
+        ));
+    }
+
+    #[test]
+    fn open_rejects_wrong_application_id() {
+        open_crafted(&altered(
+            "application_id = 1297109809",
+            "application_id = 0",
+        ));
+        open_crafted(&altered(
+            "application_id = 1297109809",
+            "application_id = 7",
+        ));
+    }
+
+    #[test]
+    fn rejection_leaves_the_main_file_alone_with_a_pending_wal() {
+        let (tmp, path) = temp_db();
+        drop(Store::create(&path).unwrap());
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA wal_autocheckpoint = 0; CREATE TABLE more (a);")
+            .unwrap();
+        // Copied while the writer is open, so the change is only in the WAL.
+        let copy = tmp.path().join("copy.db");
+        let copy_wal = tmp.path().join("copy.db-wal");
+        let main = fs::read(&path).unwrap();
+        let wal = fs::read(tmp.path().join("vault.db-wal")).unwrap();
+        assert!(!wal.is_empty());
+        write_private(&copy, &main);
+        write_private(&copy_wal, &wal);
+
+        assert!(matches!(Store::open(&copy), Err(e) if e == NOT_A_VAULT));
+        assert_eq!(fs::read(&copy).unwrap(), main);
+        assert_eq!(fs::read(&copy_wal).unwrap(), wal);
+    }
+
+    #[test]
+    fn open_rejects_hardlinked_db() {
+        let (tmp, path) = temp_db();
+        drop(Store::create(&path).unwrap());
+        fs::hard_link(&path, tmp.path().join("second-name")).unwrap();
+        assert!(matches!(Store::open(&path), Err(CoreError::Io(m)) if m.contains("hard link")));
+    }
+
+    #[test]
+    fn open_rejects_loose_mode() {
+        let (_tmp, path) = temp_db();
+        drop(Store::create(&path).unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(matches!(Store::open(&path), Err(CoreError::Io(_))));
+    }
+
+    #[test]
+    fn open_rejects_a_journal() {
+        let (tmp, path) = temp_db();
+        drop(Store::create(&path).unwrap());
+        let journal = tmp.path().join("vault.db-journal");
+        write_private(&journal, b"planted");
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(Store::open(&path), Err(CoreError::Io(m)) if m.contains("journal")));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(&journal).unwrap(), b"planted");
+    }
+
+    #[test]
+    fn a_rolled_back_transaction_cannot_go_on() {
+        let (_tmp, path) = temp_db();
+        let mut store = Store::create(&path).unwrap();
+        let (a, b) = (Id([1; 16]), Id([2; 16]));
+        let result = store.tx(|tx| {
+            tx.put_vault(&vault(a))?;
+            // What SQLite does by itself after, say, a full disk.
+            tx.0.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(tx.put_vault(&vault(b)), Err(ABORTED));
+            assert_eq!(tx.get_vault(a), Err(ABORTED));
+            assert_eq!(tx.list_vaults(), Err(ABORTED));
+            // Swallowing the errors does not get a commit.
+            Ok(())
+        });
+        assert_eq!(result, Err(ABORTED));
+        assert!(store.tx(|tx| tx.list_vaults()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn items_of_a_vault_are_found_by_index() {
+        let (_tmp, path) = temp_db();
+        let store = Store::create(&path).unwrap();
+        let plan: String = store
+            .conn
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {VAULT_ITEMS}"),
+                [[0u8; 16]],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("items_by_vault"), "{plan}");
+    }
+
+    #[test]
+    fn open_rejects_unknown_schema_version() {
+        let (_tmp, path) = temp_db();
+        let store = Store::create(&path).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE meta SET value = x'00000002' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        drop(store);
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            Store::open(&path),
+            Err(CoreError::Integrity("unsupported database schema version"))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn connections_are_hardened() {
+        let (_tmp, path) = temp_db();
+        for store in [Store::create(&path).unwrap(), Store::open(&path).unwrap()] {
+            let pragma = |name: &str| -> i64 {
+                store
+                    .conn
+                    .pragma_query_value(None, name, |row| row.get(0))
+                    .unwrap()
+            };
+            assert_eq!(pragma("foreign_keys"), 1);
+            assert_eq!(pragma("secure_delete"), 1);
+            assert_eq!(pragma("synchronous"), 2);
+            assert_eq!(pragma("busy_timeout"), 5000);
+            assert_eq!(pragma("trusted_schema"), 0);
+            assert_eq!(pragma("cell_size_check"), 1);
+            assert_eq!(pragma("journal_size_limit"), 0);
+            assert_eq!(pragma("application_id"), APPLICATION_ID);
+            let journal: String = store
+                .conn
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .unwrap();
+            assert_eq!(journal, "wal");
+        }
+    }
+
+    #[test]
+    fn rows_roundtrip_and_replace() {
+        let (_tmp, path) = temp_db();
+        let mut store = Store::create(&path).unwrap();
+        let (v1, v2, i1, i2) = (Id([1; 16]), Id([2; 16]), Id([3; 16]), Id([4; 16]));
+        let mut account = AccountRow {
+            id: Id([7; 16]),
+            kdf: KdfParams::DEFAULT,
+            salt: [1; 16],
+            sealed_keys: vec![2; 96],
+            x25519_pub: [3; 32],
+            ed25519_pub: [4; 32],
+        };
+        let wrap = WrapRow {
+            vault_id: v1,
+            key_version: u32::MAX,
+            member_id: Id([7; 16]),
+            recipient_x25519: [3; 32],
+            level: Level::Manage,
+            commitment: [5; 32],
+            wrapped: vec![6; 80],
+            signer_id: Id([7; 16]),
+            signature: [8; 64],
+        };
+        store
+            .tx(|tx| {
+                assert_eq!(tx.get_account()?, None);
+                assert_eq!(tx.get_vault(v1)?, None);
+                assert_eq!(tx.get_item(i1)?, None);
+                assert_eq!(tx.get_head(v1)?, None);
+                tx.put_account(&account)?;
+                tx.put_vault(&vault(v2))?;
+                tx.put_vault(&vault(v1))?;
+                tx.put_wrap(&wrap)?;
+                tx.put_item(&item(i2, v2))?;
+                tx.put_item(&item(i1, v1))?;
+                tx.put_head(v1, 1, &[1; 32])
+            })
+            .unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        account.sealed_keys = vec![9; 96];
+        store
+            .tx(|tx| {
+                tx.put_account(&account)?;
+                assert_eq!(tx.get_account()?.as_ref(), Some(&account));
+                assert_eq!(tx.list_vaults()?, [vault(v1), vault(v2)]);
+                assert_eq!(
+                    tx.get_wrap(v1, u32::MAX, Id([7; 16]))?.as_ref(),
+                    Some(&wrap)
+                );
+                assert_eq!(tx.get_wrap(v1, 1, Id([7; 16]))?, None);
+                assert_eq!(tx.list_wraps(v1)?, std::slice::from_ref(&wrap));
+                assert!(tx.list_wraps(v2)?.is_empty());
+                assert_eq!(tx.list_items(None)?, [item(i1, v1), item(i2, v2)]);
+                assert_eq!(tx.list_items(Some(v2))?, [item(i2, v2)]);
+
+                let mut changed = item(i1, v1);
+                changed.revision = 2;
+                changed.sealed_content = Vec::new();
+                changed.deleted = true;
+                tx.put_item(&changed)?;
+                assert_eq!(tx.get_item(i1)?, Some(changed));
+
+                tx.put_head(v1, 2, &[2; 32])?;
+                assert_eq!(
+                    tx.get_head(v1)?,
+                    Some(HeadRow {
+                        len: 2,
+                        head: [2; 32]
+                    })
+                );
+
+                tx.delete_vault(v1)?;
+                assert!(tx.get_vault(v1)?.unwrap().deleted);
+                assert_eq!(tx.delete_vault(Id([0; 16])), Err(CoreError::NotFound));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_second_account_and_orphan_rows() {
+        let (_tmp, path) = temp_db();
+        let mut store = Store::create(&path).unwrap();
+        let row = |id| AccountRow {
+            id,
+            kdf: KdfParams::DEFAULT,
+            salt: [0; 16],
+            sealed_keys: Vec::new(),
+            x25519_pub: [0; 32],
+            ed25519_pub: [0; 32],
+        };
+        store.tx(|tx| tx.put_account(&row(Id([1; 16])))).unwrap();
+        assert!(matches!(
+            store.tx(|tx| tx.put_account(&row(Id([2; 16])))),
+            Err(CoreError::Integrity(_))
+        ));
+        assert!(matches!(
+            store.tx(|tx| tx.put_item(&item(Id([3; 16]), Id([4; 16])))),
+            Err(CoreError::Integrity(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_stored_values_are_integrity_errors() {
+        let (_tmp, path) = temp_db();
+        let mut store = Store::create(&path).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO vaults VALUES (x'00', x'', 1, 0);",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.tx(|tx| tx.list_vaults()),
+            Err(CoreError::Integrity(_))
+        ));
+    }
+
+    #[test]
+    fn tx_rolls_back_on_error() {
+        let (_tmp, path) = temp_db();
+        let mut store = Store::create(&path).unwrap();
+        let id = Id([1; 16]);
+        let result: Result<(), CoreError> = store.tx(|tx| {
+            tx.put_vault(&vault(id))?;
+            tx.append_log(id, 0, b"entry")?;
+            Err(CoreError::InvalidInput("stop"))
+        });
+        assert_eq!(result, Err(CoreError::InvalidInput("stop")));
+        store
+            .tx(|tx| {
+                assert_eq!(tx.get_vault(id)?, None);
+                assert!(tx.load_log(id)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn append_log_rejects_duplicate_seq() {
+        let (_tmp, path) = temp_db();
+        let mut store = Store::create(&path).unwrap();
+        let (a, b) = (Id([1; 16]), Id([2; 16]));
+        store
+            .tx(|tx| {
+                tx.append_log(a, 1, b"one")?;
+                tx.append_log(a, 0, b"zero")?;
+                tx.append_log(b, 0, b"other vault")
+            })
+            .unwrap();
+        assert!(matches!(
+            store.tx(|tx| tx.append_log(a, 1, b"again")),
+            Err(CoreError::Integrity(_))
+        ));
+        let log = store.tx(|tx| tx.load_log(a)).unwrap();
+        assert_eq!(log, [b"zero".to_vec(), b"one".to_vec()]);
+    }
+
+    #[test]
+    fn a_held_write_lock_is_busy() {
+        let (_tmp, path) = temp_db();
+        let mut first = Store::create(&path).unwrap();
+        let mut second = Store::open(&path).unwrap();
+        second.conn.busy_timeout(Duration::ZERO).unwrap();
+        first
+            .tx(|_| {
+                // The lock is taken at BEGIN, before anything is written.
+                assert_eq!(second.tx(|_| Ok(())), Err(CoreError::Busy));
+                Ok(())
+            })
+            .unwrap();
+        second.tx(|_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn concurrent_writers_keep_log_valid() {
+        let (_tmp, path) = temp_db();
+        drop(Store::create(&path).unwrap());
+        let vault_id = Id([1; 16]);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let mut store = Store::open(&path).unwrap();
+                    start.wait();
+                    for _ in 0..50 {
+                        loop {
+                            let mut entered = false;
+                            let appended = store.tx(|tx| {
+                                entered = true;
+                                let next = tx.load_log(vault_id)?.len() as u64;
+                                tx.append_log(vault_id, next, &next.to_be_bytes())
+                            });
+                            match appended {
+                                Ok(()) => break,
+                                // The write lock is taken at BEGIN, so a
+                                // transaction that got in cannot lose it.
+                                Err(CoreError::Busy) if !entered => std::thread::yield_now(),
+                                Err(other) => panic!("{other:?}"),
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let mut store = Store::open(&path).unwrap();
+        let log = store.tx(|tx| tx.load_log(vault_id)).unwrap();
+        let expected: Vec<_> = (0..100u64).map(|seq| seq.to_be_bytes().to_vec()).collect();
+        assert_eq!(log, expected);
+        let (count, min, max): (i64, i64, i64) = store
+            .conn
+            .query_row(
+                "SELECT count(DISTINCT seq), min(seq), max(seq) FROM vault_log",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((count, min, max), (100, 0, 99));
+    }
+}

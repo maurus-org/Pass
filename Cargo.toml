@@ -41,7 +41,9 @@ unicode-normalization = "0.1"
 getrandom = "0.4"
 
 # Storage and encoding
-rusqlite = { version = "0.44", features = ["bundled"] }
+# Default features off: they add a statement cache and a WebAssembly SQLite
+# backend, neither of which is used.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 

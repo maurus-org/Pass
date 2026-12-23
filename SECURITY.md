@@ -72,6 +72,11 @@ does not provide these protections yet.
 
 ## Known limitations
 
+- After a master password change, the old sealed account keys may persist in
+  the database's write-ahead log or in freed disk blocks. They remain protected
+  by the old password and the Secret Key.
+- The data directory checks look at owners and mode bits, not POSIX ACLs.
+
 - Memory wiping is best-effort. Some upstream crates leave transient stack
   copies that we cannot wipe, for example the per-nonce HChaCha20 subkey in
   `chacha20`. The planned mitigation is disabling core dumps and locking secret

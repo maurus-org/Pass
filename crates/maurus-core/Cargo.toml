@@ -16,7 +16,12 @@ test-util = ["maurus-crypto/test-util"]
 maurus-crypto.workspace = true
 getrandom.workspace = true
 postcard.workspace = true
+rusqlite.workspace = true
+rustix.workspace = true
 serde.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
