@@ -9,8 +9,13 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Weakened parameters for tests only. Never enable in a production build.
+# Test helpers only. Never enable in a production build.
 test-util = ["maurus-crypto/test-util"]
 
 [dependencies]
 maurus-crypto.workspace = true
+getrandom.workspace = true
+postcard.workspace = true
+serde.workspace = true
+subtle.workspace = true
+zeroize.workspace = true

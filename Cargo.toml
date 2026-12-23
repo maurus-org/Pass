@@ -34,9 +34,11 @@ x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 ed25519-dalek = { version = "3", features = ["zeroize"] }
 # Constant-time comparison of vault key commitments.
 subtle = { version = "2.6", default-features = false }
-zeroize = { version = "1.9", features = ["derive"] }
+zeroize = { version = "1.9", features = ["derive", "serde"] }
 secrecy = "0.10"
 unicode-normalization = "0.1"
+# Operating system randomness for identifiers.
+getrandom = "0.4"
 
 # Storage and encoding
 rusqlite = { version = "0.44", features = ["bundled"] }
