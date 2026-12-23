@@ -1,0 +1,389 @@
+# Maurus Pass — Design
+
+Date: 2026-12-23
+Status: Draft, awaiting approval
+
+## 1. Intent
+
+Maurus Pass is the organization's own password manager. Each org runs its own
+server (this is custom software for our org, not a multi-tenant SaaS). People
+in the org share credentials through vaults, with access controlled by roles
+and permissions modelled on a Discord server: an org has members, members hold
+roles, roles carry permissions, and vaults are granted to roles or to
+individual members.
+
+**Security comes first.** When safety and user experience conflict, safety
+wins and the UX cost is written down. Proton Pass is the reference for how it
+should work.
+
+## 2. Phases
+
+Each phase gets its own design pass before it is built. This document fully
+specifies **Phase 1**. It also pins the cryptography and data model that
+Phases 4 and 5 depend on, so that Phase 1 data never needs a breaking
+migration.
+
+| Phase | Deliverable | Repo |
+|---|---|---|
+| 1 | Rust core and the `mpass` terminal app, local-only on Linux | `maurus-org/Pass` |
+| 2 | Desktop GUI on top of the core | `maurus-org/Pass` |
+| 3 | Extras: autofill/autocomplete, import from other managers, etc. | `maurus-org/Pass` |
+| 4 | Self-hosted sync server with orgs, roles, permissions and sharing | new repo (user creates it) |
+| 5 | Android client (core through UniFFI, Android Autofill service) | new repo (user creates it) |
+
+## 3. Goals, non-goals, anti-goals
+
+**Goals**
+- End-to-end encryption: the server stores only ciphertext. A full dump of
+  the server database plus its disk reveals no secret, and no item title or
+  username either.
+- One Rust crypto/core library shared by CLI, GUI, server-side validation
+  and Android, so the crypto is written and reviewed once.
+- Org/role/permission model baked into the data format from day one.
+- Every commit reviewed by two independent reviewer agents before it lands.
+
+**Non-goals (for now)**
+- Multi-tenant hosting of many orgs on one server.
+- Account recovery after a forgotten master password (see §7.6).
+- Windows and macOS clients.
+- A browser extension (Phase 3 decides whether "autocomplete" means one).
+
+**Anti-goals: these make it a failure even if it "works"**
+- Any home-made cryptographic primitive or construction where a standard
+  exists.
+- Secrets in logs, in process arguments, in environment variables, in swap
+  where avoidable, in core dumps, or left on the clipboard.
+- A server that can read vault contents, or that can silently grant itself
+  or anyone else access.
+- Copying GPL code from Proton into this repo. Proton's
+  `proton-pass-common` is GPL-3: we study its design, we do not copy it.
+
+## 4. Constraints
+
+- Language: Rust (stable). Linux first.
+- Only well-reviewed crypto crates (RustCrypto, dalek, `hpke`, `argon2`).
+- `#![forbid(unsafe_code)]` everywhere except one small, separately reviewed
+  module for memory locking / core-dump prevention.
+- All on-disk and on-wire formats are versioned and covered by fixed test
+  vectors.
+- Licensing of dependencies: permissive only (MIT, Apache-2.0, BSD, ISC,
+  Zlib, Unicode, CC0). Enforced with `cargo-deny`.
+
+## 5. Approaches considered
+
+### 5.1 Crypto primitives
+1. **OpenPGP keys, as Proton does.** Proton wraps vault keys to users' PGP
+   address keys. That is proven, but OpenPGP is a large, complex format with a
+   long history of parser bugs. Proton uses it because their email product
+   already did.
+2. **Modern fixed primitives (chosen).** X25519 / Ed25519 identity keys, HPKE
+   (RFC 9180) to wrap vault keys to members, XChaCha20-Poly1305 for symmetric
+   encryption, Argon2id for the password. The attack surface is small, each
+   choice is fixed with no algorithm negotiation, and the Rust implementations
+   are mature.
+3. **`age` format.** Clean, but designed for files. It has no notion of key
+   versions, signatures or associated data, so we would end up building our
+   own layer on top anyway.
+
+### 5.2 Local storage
+1. **One encrypted file rewritten on every change.** Simple, but it scales
+   badly and does not fit sync.
+2. **SQLite holding only ciphertext blobs plus opaque IDs (chosen).** The same
+   shape as the server's tables, so sync becomes moving rows. Atomic writes
+   come from SQLite.
+
+### 5.3 Repo layout
+A Cargo workspace in `maurus-org/Pass` holds the crypto, core and CLI crates
+(chosen). The server and Android repos depend on these crates through a
+pinned git dependency. Splitting the crypto into its own crate keeps the most
+security-critical code small and reviewable in isolation.
+
+## 6. Architecture (Phase 1)
+
+```
+maurus-org/Pass
+├── crates/
+│   ├── maurus-crypto   # primitives + key hierarchy. Small, no I/O.
+│   ├── maurus-core     # data model, vault/item ops, local store (SQLite),
+│   │                   # password generator, TOTP, permissions model
+│   └── mpass           # terminal app (clap)
+├── docs/
+└── deny.toml, rust-toolchain.toml, CI workflows
+```
+
+- **`maurus-crypto`** exposes typed keys (`MasterKey`, `AccountKeys`,
+  `VaultKey { version }`, `ItemKey`), `seal`/`open` with mandatory associated
+  data, and signing. It has no I/O and no serde of secrets except through
+  explicit export functions. Every secret type is `Zeroize` + `ZeroizeOnDrop`,
+  and its `Debug` prints `[REDACTED]`.
+- **`maurus-core`** contains the item schema, the vault operations, the store
+  and the permission evaluation. Phase 2 (GUI) and Phase 4 (server) call this
+  crate. They never call the crypto crate directly.
+- **`mpass`** handles terminal I/O and nothing else.
+
+## 7. Cryptography and key hierarchy
+
+### 7.1 Master password → keys
+- Argon2id, random 16-byte salt per account. Default parameters: m = 256 MiB,
+  t = 3, p = 4. They are stored with the account and can only be raised. A
+  hard floor (m ≥ 64 MiB, t ≥ 3) and ceiling (m ≤ 4 GiB, t ≤ 20) are
+  enforced on read, so a tampered file can neither downgrade them nor lock
+  the app up.
+- **[OPEN — user decision, see §13]** whether a device-held Secret Key is
+  mixed into the derivation.
+- The Argon2id output (32 bytes) goes through HKDF-SHA256 into two
+  independent keys:
+  - `kek`: encrypts the account private keys locally.
+  - `auth_key`: reserved for server login in Phase 4. It never encrypts
+    anything, and the server never sees `kek`.
+
+### 7.2 Account identity
+- Each user has an X25519 key pair (to receive vault keys) and an Ed25519 key
+  pair (to sign), both generated at `mpass init`.
+- The private keys are stored sealed with `kek` (XChaCha20-Poly1305, random
+  24-byte nonce, AAD = `"maurus/account-keys/v1" || account_id`).
+
+### 7.3 Vault keys
+- Each vault key is 32 random bytes and carries a **version number**. A
+  rotation adds a new version, and old versions are kept to read old items.
+- A vault key is wrapped *per member*: HPKE base mode
+  (DHKEM-X25519-HKDF-SHA256, HKDF-SHA256, ChaCha20-Poly1305) to the member's
+  X25519 public key. The `info` field binds `vault_id`, `key_version` and
+  `member_id`.
+- Every wrapping is signed by the granter's Ed25519 key, over
+  `vault_id | key_version | member_id | grant_level | wrapped_key`. Clients
+  reject unsigned wrappings, or wrappings whose signer did not hold Manage on
+  that vault at that time.
+
+### 7.4 Items
+- Each item has its own random 32-byte item key, sealed with the vault key
+  (AAD = `"maurus/item-key/v1" | vault_id | item_id | vault_key_version`).
+- The item content (title, username, password, URLs, notes, TOTP secret,
+  custom fields) is serialized with a versioned schema and padded to size
+  buckets to hide its length. It is then sealed with the item key
+  (AAD = `"maurus/item-content/v1" | vault_id | item_id | revision`).
+- The AAD binds each ciphertext to its place. A server or attacker cannot
+  move an item between vaults, swap two items, or roll one back to a stale
+  revision without detection. Rollback is detected because clients track the
+  highest revision they have seen.
+- Each item revision is signed by its author's Ed25519 key. Clients reject
+  revisions whose author lacked Write at that time. This keeps a compromised
+  server from injecting items.
+
+### 7.4a Vault manifests (detecting withheld or deleted items)
+Each vault has a signed, hash-chained **vault log**: every item create,
+update and delete appends an entry `{seq, prev_hash, item_id, revision,
+content_hash, author_id}` signed by the author. Clients verify the chain and
+remember the latest head they saw. A server that withholds, deletes, reorders
+or rolls back items breaks the chain or presents an older head, and the
+client reports it. *(My call, from the builder review.)*
+
+### 7.5 Trusting other members' public keys (org PKI)
+A malicious server could hand a client the wrong public key for a colleague,
+and so get vault keys wrapped to itself. To prevent this:
+- At org creation, the owner's client generates an **org root signing key**
+  (Ed25519). Its fingerprint is what new members verify out-of-band when they
+  enrol (shown as words/QR).
+- A member's public keys are only trusted once signed by an admin holding the
+  `MANAGE_MEMBERS` permission, through a signature chain back to the org root.
+  Role and permission changes are likewise signed records.
+- Clients pin the org root at enrolment and verify every chain locally. The
+  server stores and relays these records but cannot forge them.
+- **Org log.** Every authorization-bearing record is an entry in one signed,
+  hash-chained **org log** `{seq, prev_hash, kind, payload, signer, sig}`.
+  That covers members, key certifications, roles (including `position` and
+  permissions), member-role assignments, vault grants, vault-key wraps,
+  ownership and removals. Permission checks ("did the signer hold X?") are
+  evaluated *at the log position* of the entry, not by timestamps. So a
+  server cannot backdate a revoked admin's actions or drop a revocation
+  without forking the log. Clients compare log heads with each other
+  whenever they sync (and show the head hash in the UI), so a forked view is
+  detectable. *(My call.)*
+- **Mutual verification at enrolment.** An admin creates an invite. The
+  admin's client generates a one-time 128-bit invite secret, which reaches the
+  invitee out-of-band as a code/QR. The invitee's client returns its public
+  keys with an HMAC under that secret, and receives the org root fingerprint
+  MACed the same way. Each side rejects a mismatch. The server never sees the
+  secret, so it cannot substitute either key. *(My call.)*
+- **Owners and the root key.** "Owner" is a signed log entry. The root key is
+  wrapped to every owner, there can be several owners, and the app urges at
+  least two, so one forgotten password cannot orphan the org. Ownership
+  transfer is a log entry signed by an existing owner. A compromised root
+  key is handled by a manual re-root: a new root, signed by the old one if it
+  is still available, and every member re-verifies the fingerprint.
+  *(My call; details in Phase 4.)*
+
+### 7.5a Devices
+A member has **one account identity** (the X25519/Ed25519 pairs). On the
+server it is stored sealed with `kek`, so it can be unlocked on each device.
+Each device also has its own session/auth credential, so one lost device can
+be signed out on its own. If a device is believed compromised, the member
+rotates their account keys: a new identity is certified in the org log, and
+vaults are re-wrapped. *(My call: per-device keys would make revocation
+finer, but they multiply the wraps and the complexity.)*
+- Phase 1 creates the account keys and the record formats. The org root and
+  the chain are exercised in Phase 4.
+
+### 7.6 Recovery
+There is no recovery by default: a forgotten master password means that
+user's copy of their keys is gone. In the org setting, an admin can re-share
+vaults to the user's *new* account. The data survives as long as someone else
+still has access. A user's personal vault is lost.
+
+An optional, explicit **org recovery key** (escrow) may be designed in
+Phase 4. It is off by default.
+
+### 7.7 Memory and process hygiene
+- Secrets live in `Zeroizing`/`secrecy` wrappers and are wiped on drop.
+- At startup: `prctl(PR_SET_DUMPABLE, 0)` and `RLIMIT_CORE = 0`, so no core
+  dumps and no ptrace by other same-user processes. Secret buffers are
+  `mlock`ed where the OS allows it, with a warning if not.
+- The master password is read from `/dev/tty` with no echo. It is never
+  accepted as an argument, never read from an environment variable, and
+  never logged.
+- Errors never include secret material. Decryption failures do not say
+  *which* check failed.
+
+## 8. Data model (designed for orgs from day one)
+
+```
+Org            id, name, root_pubkey
+Member         id, org_id, display_name, x25519_pub, ed25519_pub,
+               signed_by, status (invited|active|suspended|removed)
+Role           id, org_id, name, position (hierarchy, like Discord),
+               permissions: bitflags
+MemberRole     member_id, role_id                     (signed record)
+Vault          id, org_id (nullable = personal), encrypted name/description,
+               current_key_version
+VaultGrant     vault_id, subject (member | role), level (Read|Write|Manage)
+VaultKeyWrap   vault_id, key_version, member_id, hpke_ciphertext, signature
+Item           id, vault_id, revision, vault_key_version, sealed_item_key,
+               sealed_content, author_id, signature, created/updated time
+```
+
+### 8.1 Org-level permissions (bitflags on roles)
+`ADMINISTRATOR` (everything), `MANAGE_ORG`, `MANAGE_ROLES`,
+`MANAGE_MEMBERS` (invite, suspend, remove, sign keys), `CREATE_VAULTS`,
+`VIEW_AUDIT_LOG`.
+
+As in Discord, a member can only manage roles positioned *below* their own
+highest role, and can only grant permissions they themselves hold. The owner
+is above all roles.
+
+### 8.2 Vault-level access
+A vault is granted to a role or to a member, at a level:
+- **Read:** view and copy items.
+- **Write:** Read, plus create, edit and delete items.
+- **Manage:** Write, plus share and unshare the vault and rotate its key.
+
+A member's effective level is the highest of their direct grant and the
+grants on their roles.
+
+**Read access is enforced by cryptography**: you hold the vault key or you
+do not. **Write and Manage** are enforced by the server *and* checked by
+every client through the signatures in §7.4 and §7.5.
+
+### 8.3 Consequences of E2E, written down as accepted UX costs
+- **Granting a vault to a role** means wrapping the vault key for every
+  current member of that role. When someone later gains the role, their
+  access stays *pending* until a client with Manage on that vault comes
+  online and wraps the key for them. The server cannot do it, because it
+  cannot read the key.
+- **Removing someone from a vault or the org** rotates the vault key. Items
+  written afterwards use the new key. Until the rotation happens, the vault
+  is in a *pending-rotation* state: clients refuse to write new items into
+  it, and the server rejects the removed member. Safety over convenience;
+  *(my call)*. The removed person may still have
+  copies of what they could already see, so the UI recommends changing those
+  passwords.
+
+### 8.4 Phase 1 and local data
+In Phase 1, `mpass init` creates a local account and personal vaults
+(`org_id = null`). Joining an org server in Phase 4 enrols the existing
+account keys. Personal vaults stay personal unless they are moved.
+
+## 9. Phase 1 — the `mpass` terminal app
+
+```
+mpass init                         create account + first vault
+mpass vault list|create|rename|delete
+mpass add login|note [--vault V]   interactive prompts; password can be generated
+mpass list [--vault V] [QUERY]     titles/usernames/urls, never passwords
+mpass show ITEM [--reveal]         password masked unless --reveal
+mpass get ITEM [FIELD] --copy      copy to clipboard, auto-clear after 30 s
+mpass edit ITEM | mpass rm ITEM
+mpass gen [--length N | --words N] [--no-symbols] ...
+mpass totp ITEM [--copy]
+mpass export --encrypted FILE      sealed with a separate export passphrase (Argon2id + XChaCha20-Poly1305),
+                                   versioned format with test vectors; plaintext export requires
+                                   typing a confirmation phrase
+mpass passwd                       change master password (re-wraps account keys only)
+```
+
+- **Unlock:** every invocation asks for the master password. There is no
+  background agent in Phase 1: an agent is a long-lived process holding keys,
+  and the extra risk is not justified until the GUI needs it.
+- **Clipboard:** Wayland (`wl-copy`/data-control) and X11. The clipboard is
+  marked with the password-manager hint MIME type so clipboard managers skip
+  it. A detached helper clears it after 30 s, but only if the clipboard still
+  holds our value.
+- **Search:** decrypts titles in memory after unlock. There is no plaintext
+  index on disk.
+- **Password generator:** random characters from the OS CSPRNG, or diceware
+  passphrases from the EFF wordlist. Defaults: 20 characters / 6 words.
+- **Data location:** `$XDG_DATA_HOME/maurus-pass/` with mode 0700 and the
+  database at 0600. The app refuses to run if permissions are looser.
+
+## 9a. Local threat model (Phase 1)
+In scope: theft of the disk or of the database file; other users on the same
+machine. Out of scope: malware running as the same user. It can replace the
+`mpass` binary or log keystrokes, so file-level rollback protection would add
+complexity without stopping it. The Argon2 ceiling (§7.1) still prevents a
+tampered file from bricking the app.
+
+## 10. Phase 4 decisions pinned now (detail in Phase 4's design)
+- **Login:** OPAQUE (`opaque-ke`) with `auth_key`, so the server never
+  receives anything equivalent to the password. TOTP/WebAuthn second factor.
+- **Server:** axum + PostgreSQL, TLS required, signed audit log of
+  membership, role and grant changes.
+- **Sync:** row-level, last-writer-wins per item, revision-checked.
+
+## 11. Engineering process
+
+- **TDD:** tests first for each behaviour. Crypto has fixed test vectors,
+  plus negative tests (tampered AAD, wrong key, downgraded parameters,
+  swapped items) that must fail closed.
+- **Two-agent review on every commit.** The implementer prepares the change.
+  Two fresh reviewer agents review the diff independently:
+  1. A **security reviewer**: crypto misuse, secret handling, trust
+     boundaries, dependency changes.
+  2. A **correctness reviewer**: logic, tests, error handling, spec
+     conformance.
+
+  Both must approve, and their findings are fixed and re-reviewed, before the
+  commit lands. The commit message carries `Reviewed-by:` trailers naming
+  both reviews. Safety findings beat UX findings.
+- **CI (GitHub Actions):** `cargo fmt --check`, `clippy -D warnings`,
+  `cargo test`, `cargo deny check` (licenses + advisories), on every push.
+- **Branches:** work on a feature branch, push, and merge to `main` after
+  review. Pull requests are opened only when the user asks for them.
+
+## 12. Left to the builder
+- Exact crate versions (latest stable at implementation time, audited).
+- CLI output formatting and wording.
+- Internal module layout within each crate.
+- SQLite schema details beyond §8 (indexes, migrations tooling).
+- The serialization format for item content (must be versioned and
+  deterministic for signing; e.g. a fixed-field binary encoding or canonical
+  CBOR).
+
+## 13. Open decision
+
+**Device-held Secret Key (1Password-style).** For a second device to sign
+in, the account keys sealed with `kek` have to live on the server. Anyone
+with a server dump can then attack each master password offline, held back
+only by Argon2. Mixing in a random 128-bit Secret Key that is stored only on
+devices, plus a printed "emergency kit", makes such a dump useless. The cost
+is that every new device needs that key, and losing both the key and every
+device means losing the account. This changes §7.1, so it must be decided
+before Phase 1.
