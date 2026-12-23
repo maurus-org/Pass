@@ -1,0 +1,86 @@
+# Security
+
+Threat model summary for Maurus Pass. The full design is in
+[the spec](docs/superpowers/specs/2026-12-23-maurus-pass-design.md) (sections
+3, 7 and 9a). This describes the intended design; the code is being built and
+does not provide these protections yet.
+
+## Goals
+
+- End-to-end encryption: a server stores only ciphertext. A full dump of its
+  database and disk reveals no secret, item title or username.
+- One Rust crypto/core library shared by all clients, so the crypto is written
+  and reviewed once.
+- Organizations, roles and permissions are part of the data format from the
+  start.
+- Every commit is reviewed by two independent reviewer agents before it lands.
+
+## Non-goals (for now)
+
+- Multi-tenant hosting of many orgs on one server.
+- Account recovery after a forgotten master password.
+- Windows and macOS clients.
+- A browser extension.
+
+## Failures we treat as fatal
+
+- Home-made cryptographic primitives or constructions where a standard exists.
+- Secrets in logs, process arguments, environment variables, swap (where
+  avoidable), core dumps, or left on the clipboard.
+- A server that can read vault contents, or silently grant itself or anyone
+  else access.
+- Copying GPL code from Proton into this repository.
+
+## Cryptography and key hierarchy
+
+- **Master password:** Argon2id with a random 16-byte salt per account
+  (default m = 256 MiB, t = 3, p = 4). Stored parameters can only be raised; a
+  floor (m >= 64 MiB, t >= 3) and a ceiling (m <= 4 GiB, t <= 20,
+  p <= 16) are enforced on read.
+- **Secret Key:** a random 128-bit key generated at `mpass init`, kept only on
+  the user's devices (file `secret-key`, mode 0600) and never sent to a
+  server. The Argon2id output is combined with it through HKDF-SHA256 into a
+  key-encryption key (`kek`) and a separate `auth_key` reserved for server
+  login. A server dump alone gives nothing to guess passwords against.
+  Losing the Secret Key and every device means losing the account.
+- **Account identity:** X25519 and Ed25519 key pairs, private keys sealed with
+  `kek` using XChaCha20-Poly1305.
+- **Vault keys:** random, versioned, wrapped per member with HPKE (X25519,
+  HKDF-SHA256, ChaCha20-Poly1305); every wrap is signed by the granter, and clients reject wraps whose signer
+  lacked Manage on the vault.
+- **Items:** each has its own key sealed by the vault key. Content is padded
+  and sealed with associated data binding it to its vault, item and revision.
+  Revisions are signed, and clients reject revisions whose author lacked
+  Write. A signed, hash-chained vault log detects withheld,
+  deleted, reordered or rolled-back items.
+- **Org trust (server phase):** member keys, roles and grants are signed
+  entries in a hash-chained org log rooted in an org signing key that members
+  verify out of band. The server relays these records but cannot forge them.
+  Clients compare org-log heads to detect forked views.
+- **Recovery:** none by default. An optional org recovery key may be designed
+  later and would be off by default.
+
+## Memory and process hygiene
+
+- Secrets are held in zeroizing wrappers and wiped on drop.
+- Core dumps and same-user ptrace are disabled at startup; secret buffers are
+  locked in memory where the OS allows it, with a warning if not.
+- The master password is read from `/dev/tty` without echo, never from
+  arguments or the environment, and never logged.
+- Errors never include secret material, and decryption failures do not say
+  which check failed.
+
+## Local threat model (Phase 1)
+
+- **In scope:** theft of the disk or the database file; other users on the same
+  machine. A thief of the whole disk also gets the Secret Key file, so the
+  master password (with Argon2id) remains the barrier.
+- **Out of scope:** malware running as the same user. It can replace the
+  `mpass` binary or log keystrokes, so file-level rollback protection would not
+  stop it.
+
+## Reporting a vulnerability
+
+Report privately to the maurus-org maintainers through GitHub private
+vulnerability reporting (the repository's Security tab, "Report a
+vulnerability") or a security advisory. Do not open a public issue.

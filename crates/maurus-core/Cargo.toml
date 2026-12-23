@@ -1,0 +1,16 @@
+[package]
+name = "maurus-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Weakened parameters for tests only. Never enable in a production build.
+test-util = ["maurus-crypto/test-util"]
+
+[dependencies]
+maurus-crypto.workspace = true
