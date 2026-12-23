@@ -61,7 +61,6 @@ sha1 = { version = "0.11", default-features = false, features = ["zeroize"] }
 
 # CLI and system
 clap = { version = "4", features = ["derive"] }
-rpassword = "7"
 rustix = { version = "1", features = ["fs", "mm", "process"] }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 

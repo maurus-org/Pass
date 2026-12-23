@@ -125,8 +125,9 @@ impl ZeroizeOnDrop for DerivedKeys {}
 /// runs Argon2id and splits the result with HKDF-SHA256 keyed by the Secret Key.
 ///
 /// # Errors
-/// [`CryptoError::InvalidParams`] if `params` is out of range or the memory
-/// for Argon2id cannot be allocated.
+/// [`CryptoError::InvalidParams`] if `params` is out of range;
+/// [`CryptoError::OutOfMemory`] if the memory for Argon2id cannot be
+/// allocated, which happens before any hashing.
 pub fn derive(
     password: &SecretString,
     salt: &Salt,
@@ -195,7 +196,7 @@ fn argon2id(
     let mut memory: Zeroizing<Vec<Block>> = Zeroizing::new(Vec::new());
     memory
         .try_reserve_exact(block_count)
-        .map_err(|_| CryptoError::InvalidParams)?;
+        .map_err(|_| CryptoError::OutOfMemory)?;
     memory.resize(block_count, Block::new());
 
     argon

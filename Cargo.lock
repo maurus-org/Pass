@@ -420,6 +420,10 @@ name = "mpass"
 version = "0.1.0"
 dependencies = [
  "maurus-core",
+ "rustix",
+ "sha2",
+ "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]

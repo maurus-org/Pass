@@ -28,4 +28,6 @@ totp-rs.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# The page size, to set a memory limit.
+rustix = { workspace = true, features = ["param"] }
 tempfile.workspace = true

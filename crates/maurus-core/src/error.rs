@@ -7,7 +7,7 @@ use maurus_crypto::CryptoError;
 /// Failure of a `maurus-core` operation.
 ///
 /// No variant may carry secret data. `Debug` leaves out the contents of
-/// [`CoreError::Ambiguous`] and [`CoreError::Io`].
+/// [`CoreError::Ambiguous`], [`CoreError::Io`] and [`CoreError::IncompleteInit`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum CoreError {
     /// The vault is locked.
@@ -27,6 +27,13 @@ pub enum CoreError {
     Io(String),
     /// The caller passed a value that is not accepted.
     InvalidInput(&'static str),
+    /// The memory for the key derivation could not be allocated. Says nothing
+    /// about the password: it was not tried.
+    OutOfMemory,
+    /// The data directory is left from an `init` that did not finish. Holds
+    /// what to do about it: only paths and fixed text, and only ever advice to
+    /// move files away, never to delete them.
+    IncompleteInit(String),
 }
 
 impl fmt::Debug for CoreError {
@@ -40,6 +47,8 @@ impl fmt::Debug for CoreError {
             Self::Busy => f.write_str("Busy"),
             Self::Io(_) => f.write_str("Io(..)"),
             Self::InvalidInput(what) => f.debug_tuple("InvalidInput").field(what).finish(),
+            Self::OutOfMemory => f.write_str("OutOfMemory"),
+            Self::IncompleteInit(_) => f.write_str("IncompleteInit(..)"),
         }
     }
 }
@@ -56,16 +65,26 @@ impl fmt::Display for CoreError {
             Self::Busy => f.write_str("the store is busy"),
             Self::Io(cause) => write!(f, "input/output error: {cause}"),
             Self::InvalidInput(what) => f.write_str(what),
+            Self::OutOfMemory => f.write_str("not enough memory"),
+            Self::IncompleteInit(advice) => f.write_str(advice),
         }
     }
 }
 
 impl std::error::Error for CoreError {}
 
-/// Drops the detail: every cryptographic failure looks the same.
+/// Drops the detail: every cryptographic failure looks the same. Only a lack
+/// of memory is kept apart. It depends on no secret, and must not look like a
+/// wrong password.
 impl From<CryptoError> for CoreError {
-    fn from(_: CryptoError) -> Self {
-        Self::Crypto
+    fn from(error: CryptoError) -> Self {
+        match error {
+            CryptoError::OutOfMemory => Self::OutOfMemory,
+            CryptoError::Decrypt
+            | CryptoError::InvalidParams
+            | CryptoError::InvalidEncoding
+            | CryptoError::BadSignature => Self::Crypto,
+        }
     }
 }
 
@@ -77,7 +96,21 @@ mod tests {
 
     #[test]
     fn crypto_errors_map_to_crypto() {
-        assert_eq!(CoreError::from(CryptoError::Decrypt), CoreError::Crypto);
+        for error in [
+            CryptoError::Decrypt,
+            CryptoError::InvalidParams,
+            CryptoError::InvalidEncoding,
+            CryptoError::BadSignature,
+        ] {
+            assert_eq!(CoreError::from(error), CoreError::Crypto);
+        }
+    }
+
+    #[test]
+    fn out_of_memory_is_not_a_crypto_failure() {
+        let error = CoreError::from(CryptoError::OutOfMemory);
+        assert_eq!(error, CoreError::OutOfMemory);
+        assert_eq!(error.to_string(), "not enough memory");
     }
 
     #[test]
@@ -86,6 +119,8 @@ mod tests {
         assert_eq!(format!("{ambiguous:?}"), "Ambiguous(2 matches)");
         let io = CoreError::Io("/home/alice/vault".into());
         assert_eq!(format!("{io:?}"), "Io(..)");
+        let incomplete = CoreError::IncompleteInit("/home/alice/vault".into());
+        assert_eq!(format!("{incomplete:?}"), "IncompleteInit(..)");
         assert_eq!(
             format!("{:?}", CoreError::InvalidInput("invalid id")),
             "InvalidInput(\"invalid id\")"

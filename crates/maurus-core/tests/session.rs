@@ -4,6 +4,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Command;
 
 use maurus_core::{
     CoreError, DataDir, ItemKind, ItemSummary, ItemV1, Session, Store, encode_item,
@@ -11,10 +12,13 @@ use maurus_core::{
 };
 use maurus_crypto::{KdfParams, SecretKey};
 use rusqlite::{Connection, params};
+use rustix::process::{Resource, Rlimit, setrlimit};
 use secrecy::SecretString;
 use zeroize::Zeroizing;
 
 const PASSWORD: &str = "correct horse battery staple";
+/// Set in a child process of `rerun_as_child`: the data directory.
+const CHILD_DIR: &str = "MAURUS_TEST_CHILD_DIR";
 
 fn pw(s: &str) -> SecretString {
     SecretString::from(s.to_owned())
@@ -244,13 +248,42 @@ fn unlock_rejects_swapped_public_key() {
     Session::unlock(&f.dir, &pw(PASSWORD)).unwrap();
 }
 
-#[test]
-fn unlock_incomplete_init_gives_clear_error() {
+/// The text of an `IncompleteInit`. It must tell the user to move files, and
+/// neither to delete them nor that someone tampered with them.
+fn incomplete<T: std::fmt::Debug>(result: Result<T, CoreError>) -> String {
+    match result {
+        Err(CoreError::IncompleteInit(advice)) => {
+            let lower = advice.to_lowercase();
+            // First that a vault may have been lost, then what to do if not.
+            let backup = lower.find("backup").expect("mentions a backup");
+            let unfinished = lower.find("earlier mpass init").unwrap();
+            assert!(backup < unfinished, "{advice}");
+            assert!(lower[unfinished..].contains("move"), "{advice}");
+            for word in ["delete", "remove", "rm ", "tamper", "integrity"] {
+                assert!(!lower.contains(word), "{advice}");
+            }
+            advice
+        }
+        other => panic!("expected an incomplete init, got {other:?}"),
+    }
+}
+
+/// A data directory with a database that never got its account.
+fn accountless() -> (Fixture, DataDir) {
     let f = fixture();
     let mut dir = f.dir.clone();
     dir.create_secure().unwrap();
-    // A database that never got its account.
     drop(Store::create(&dir.db_path()).unwrap());
+    (f, dir)
+}
+
+fn init_in(dir: &DataDir) -> Result<Session, CoreError> {
+    Session::init(dir, &pw(PASSWORD), KdfParams::MINIMUM).map(|(session, _)| session)
+}
+
+#[test]
+fn accountless_empty_db_is_incomplete_init() {
+    let (f, dir) = accountless();
     fs::write(
         dir.secret_key_path(),
         format!("{}\n", *SecretKey::generate().to_display()),
@@ -258,16 +291,139 @@ fn unlock_incomplete_init_gives_clear_error() {
     .unwrap();
     fs::set_permissions(dir.secret_key_path(), fs::Permissions::from_mode(0o600)).unwrap();
 
-    let error = Session::unlock(&f.dir, &pw(PASSWORD)).unwrap_err();
+    let before = fs::read(dir.db_path()).unwrap();
+    let advice = incomplete(Session::unlock(&f.dir, &pw(PASSWORD)));
+    assert!(advice.contains(dir.db_path().to_str().unwrap()), "{advice}");
+    // And init does not overwrite it, but says the same.
+    assert_eq!(incomplete(init_in(&f.dir)), advice);
+    assert_eq!(fs::read(dir.db_path()).unwrap(), before);
+
+    // Following the advice works.
+    let away = f.dir.root.parent().unwrap().join("away");
+    fs::create_dir(&away).unwrap();
+    for name in ["vault.db", "secret-key"] {
+        fs::rename(dir.root.join(name), away.join(name)).unwrap();
+    }
+    init_in(&f.dir).unwrap();
+}
+
+#[test]
+fn files_without_vault_db_are_incomplete_init() {
+    for name in [
+        "secret-key",
+        "vault.db-wal",
+        "vault.db-shm",
+        "vault.db-journal",
+    ] {
+        let f = fixture();
+        let mut dir = f.dir.clone();
+        dir.create_secure().unwrap();
+        let path = dir.root.join(name);
+        fs::write(&path, b"left over").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let advice = incomplete(init_in(&f.dir));
+        assert!(advice.contains(path.to_str().unwrap()), "{advice}");
+        assert_eq!(fs::read(&path).unwrap(), b"left over");
+    }
+}
+
+#[test]
+fn accountless_db_with_items_is_integrity_not_incomplete() {
+    // Each table alone is enough to mean that a vault was here.
+    let tables = [
+        "vaults",
+        "vault_log",
+        "vault_heads",
+        "vault_key_wraps",
+        "items",
+    ];
+    for keep in tables.iter().map(Some).chain([None]) {
+        let (f, mut session, _sk) = init();
+        let vault = personal(&mut session);
+        session.add_item(vault, &note("Wifi")).unwrap();
+        drop(session);
+        let conn = raw(&data_root(&f));
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM account")
+            .unwrap();
+        for table in tables {
+            if keep.is_some_and(|keep| *keep != table) {
+                conn.execute(&format!("DELETE FROM {table}"), []).unwrap();
+            }
+        }
+        drop(conn);
+        assert_integrity(Session::unlock(&f.dir, &pw(PASSWORD)));
+        // Init refuses, for the same reason, and leaves it alone.
+        assert_integrity(init_in(&f.dir));
+        let conn = raw(&data_root(&f));
+        let rows: i64 = tables
+            .iter()
+            .map(|table| {
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+            })
+            .sum();
+        assert!(rows > 0, "{keep:?}");
+    }
+}
+
+/// Runs the named test of this binary again in a child process, with
+/// `CHILD_DIR` set. The child must run exactly that test and pass.
+fn rerun_as_child(test: &str, dir: &Path) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD_DIR, dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        matches!(error, CoreError::Integrity(msg) if msg.contains("incomplete initialization")),
-        "{error:?}"
+        output.status.success() && stdout.contains("1 passed"),
+        "{}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
     );
-    // And init does not overwrite it.
-    let error = Session::init(&f.dir, &pw(PASSWORD), KdfParams::MINIMUM).unwrap_err();
-    assert!(
-        matches!(&error, CoreError::Io(msg) if msg.contains("incomplete initialization")),
-        "{error:?}"
+}
+
+#[test]
+fn argon2_allocation_failure_is_out_of_memory() {
+    if let Some(root) = std::env::var_os(CHILD_DIR) {
+        // Room for everything but the 256 MiB of Argon2id. A limit on the
+        // address space, because overcommit lets large requests succeed.
+        let statm = fs::read_to_string("/proc/self/statm").unwrap();
+        let pages: u64 = statm.split(' ').next().unwrap().parse().unwrap();
+        let limit = pages * rustix::param::page_size() as u64 + (128 << 20);
+        setrlimit(
+            Resource::As,
+            Rlimit {
+                current: Some(limit),
+                maximum: Some(limit),
+            },
+        )
+        .unwrap();
+        let dir = DataDir { root: root.into() };
+        // Whatever the password: it was never tried.
+        for password in [PASSWORD, "wrong"] {
+            let error = Session::unlock(&dir, &pw(password)).unwrap_err();
+            assert_eq!(error, CoreError::OutOfMemory);
+            assert_eq!(error.to_string(), "not enough memory");
+        }
+        let new = DataDir {
+            root: dir.root.parent().unwrap().join("new"),
+        };
+        let error = Session::init(&new, &pw(PASSWORD), KdfParams::DEFAULT).unwrap_err();
+        assert_eq!(error, CoreError::OutOfMemory);
+        return;
+    }
+    let f = fixture();
+    drop(Session::init(&f.dir, &pw(PASSWORD), KdfParams::DEFAULT).unwrap());
+    rerun_as_child("argon2_allocation_failure_is_out_of_memory", &f.dir.root);
+    // With enough memory the same vault unlocks, and a wrong password still
+    // looks like one.
+    Session::unlock(&f.dir, &pw(PASSWORD)).unwrap();
+    assert_eq!(
+        Session::unlock(&f.dir, &pw("wrong")).unwrap_err(),
+        CoreError::Crypto
     );
 }
 

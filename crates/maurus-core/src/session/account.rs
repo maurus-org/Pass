@@ -19,10 +19,6 @@ use crate::datadir::check_private_file;
 use crate::store::io_error;
 use crate::{AccountRow, CoreError, DataDir, Id, Store};
 
-/// Unlock found a database without an account.
-const INCOMPLETE: CoreError = CoreError::Integrity(
-    "incomplete initialization: delete vault.db in the data directory and run mpass init",
-);
 /// `init` builds the database under this and a random id.
 const TEMP_PREFIX: &str = "vault.db.init-";
 /// The files SQLite may keep next to a database.
@@ -115,11 +111,12 @@ impl Session {
     ///
     /// # Errors
     /// [`CoreError::InvalidInput`] for an empty password or parameters out of
-    /// range; [`CoreError::Io`] if `vault.db` or `secret-key` already exists
-    /// (with a recovery hint when they are left from an incomplete
-    /// initialization) or the directory is not secure; [`CoreError::Busy`] if
-    /// another `init` is running in the directory; other errors of the steps
-    /// above.
+    /// range; [`CoreError::Io`] if `vault.db` already exists or the directory
+    /// is not secure; [`CoreError::IncompleteInit`] if `vault.db` is empty, or
+    /// missing while `secret-key` or a SQLite side file is there;
+    /// [`CoreError::Integrity`] if `vault.db` holds vault data but no account;
+    /// [`CoreError::OutOfMemory`]; [`CoreError::Busy`] if another `init` is
+    /// running in the directory; other errors of the steps above.
     pub fn init(
         dir: &DataDir,
         password: &SecretString,
@@ -202,15 +199,18 @@ impl Session {
     /// [`CoreError::Crypto`], always with the same message, for a wrong
     /// password and for a missing, unreadable, malformed or wrong Secret Key,
     /// or private keys that do not match the stored public keys;
-    /// [`CoreError::Integrity`] for a database without an account (an
-    /// incomplete initialization) or stored parameters out of range;
+    /// [`CoreError::OutOfMemory`] if the memory for the key derivation cannot
+    /// be allocated, whatever the password;
+    /// [`CoreError::IncompleteInit`] for a database with neither an account
+    /// nor any vault data; [`CoreError::Integrity`] for one that has only lost
+    /// the account, or for stored parameters out of range;
     /// [`CoreError::NotFound`] if there is no data directory or database;
     /// [`CoreError::Io`] for insecure permissions.
     pub fn unlock(dir: &DataDir, password: &SecretString) -> Result<Session, CoreError> {
         let mut dir = dir.clone();
         dir.check_permissions()?;
         let mut store = Store::open(&dir.db_path())?;
-        let account = store.tx(|tx| tx.get_account())?.ok_or(INCOMPLETE)?;
+        let account = load_account(&mut store, &dir.db_path())?;
         account.kdf.validate().map_err(|_| {
             CoreError::Integrity("stored key derivation parameters are out of range")
         })?;
@@ -263,6 +263,8 @@ impl Session {
     /// # Errors
     /// [`CoreError::Crypto`] if `old` is wrong or the Secret Key file cannot
     /// be read; [`CoreError::InvalidInput`] if `new` is empty;
+    /// [`CoreError::OutOfMemory`] if the memory for the key derivation cannot
+    /// be allocated;
     /// [`CoreError::Integrity`] if the `secret-key` file or the account
     /// changed since unlock; [`CoreError::Busy`] if another process keeps the
     /// database locked; [`CoreError::Io`] if the database cannot be read or
@@ -277,10 +279,12 @@ impl Session {
             return Err(CoreError::InvalidInput("the master password is empty"));
         }
         let secret_key = self.secret_key()?;
-        let account = self.store.tx(|tx| tx.get_account())?.ok_or(INCOMPLETE)?;
-        if account.id != self.account_id {
-            return Err(CoreError::Integrity("the account changed since unlock"));
-        }
+        // It was there at unlock, so a missing one is a change as well.
+        let account = self
+            .store
+            .tx(|tx| tx.get_account())?
+            .filter(|account| account.id == self.account_id)
+            .ok_or(CoreError::Integrity("the account changed since unlock"))?;
         let checked = open_account(&account, old, &secret_key)?;
         if checked.public() != self.public {
             return Err(CoreError::Crypto);
@@ -315,15 +319,41 @@ impl Session {
     }
 }
 
+/// The account of an existing database.
+///
+/// A database without one is only an unfinished `init`, which is safe to set
+/// aside, if it holds no trace of a vault. Otherwise it is damaged and may
+/// hold recoverable data.
+fn load_account(store: &mut Store, db_path: &Path) -> Result<AccountRow, CoreError> {
+    store.tx(|tx| {
+        if let Some(account) = tx.get_account()? {
+            return Ok(account);
+        }
+        // Together: any row in vaults, log, heads, key wraps or items.
+        if !tx.list_vaults()?.is_empty() || tx.has_rows_without_vault()? {
+            return Err(CoreError::Integrity(
+                "the account is missing but vault data is present",
+            ));
+        }
+        Err(CoreError::IncompleteInit(format!(
+            "{} is empty. If you had a vault here, look for a backup of the data \
+             directory first. Otherwise an earlier mpass init may not have \
+             finished: move this file, and secret-key next to it if there is one, \
+             to another folder and run mpass init again.",
+            db_path.display()
+        )))
+    })
+}
+
 /// Derives the keys and unseals the account. Every failure is the same
-/// [`CoreError::Crypto`].
+/// [`CoreError::Crypto`], except [`CoreError::OutOfMemory`], which comes
+/// before the password is tried.
 fn open_account(
     account: &AccountRow,
     password: &SecretString,
     secret_key: &SecretKey,
 ) -> Result<AccountKeys, CoreError> {
-    let derived = derive(password, &Salt(account.salt), secret_key, &account.kdf)
-        .map_err(|_| CoreError::Crypto)?;
+    let derived = derive(password, &Salt(account.salt), secret_key, &account.kdf)?;
     let keys = AccountKeys::unseal(&derived.kek, &account.id.0, &account.sealed_keys)
         .map_err(|_| CoreError::Crypto)?;
     let stored = PublicIdentity {
@@ -387,36 +417,27 @@ fn exists(path: &Path) -> Result<bool, CoreError> {
 /// Secret Key file. Removes nothing.
 fn refuse_existing(db_path: &Path, sk_path: &Path) -> Result<(), CoreError> {
     if exists(db_path)? {
-        let has_account = Store::open(db_path)
-            .and_then(|mut store| store.tx(|tx| tx.get_account()))
-            .map(|account| account.is_some());
-        return Err(CoreError::Io(if has_account == Ok(false) {
-            format!(
-                "{} is left from an incomplete initialization: \
-                 delete it and run mpass init again",
-                db_path.display()
-            )
-        } else {
-            format!("{} already exists", db_path.display())
-        }));
+        let account =
+            Store::open(db_path).map(|mut store| load_account(&mut store, db_path).map(drop));
+        return Err(match account {
+            // The database is ours, but without an account.
+            Ok(Err(error @ (CoreError::IncompleteInit(_) | CoreError::Integrity(_)))) => error,
+            _ => CoreError::Io(format!("{} already exists", db_path.display())),
+        });
     }
-    // They may hold changes of a database that was moved away, and SQLite
-    // would replay them into a new one of the same name.
-    for suffix in SIDE_SUFFIXES {
-        let side = with_suffix(db_path, suffix);
-        if exists(&side)? {
-            return Err(CoreError::Io(format!(
-                "{} exists but there is no vault.db: move it away",
-                side.display()
+    // The side files may hold changes of a database that was moved away, and
+    // SQLite would replay them into a new one of the same name.
+    let sides = SIDE_SUFFIXES.map(|suffix| with_suffix(db_path, suffix));
+    for left in sides.iter().map(PathBuf::as_path).chain([sk_path]) {
+        if exists(left)? {
+            return Err(CoreError::IncompleteInit(format!(
+                "{} exists but there is no vault.db. If you had a vault here, \
+                 it may have been moved or lost: look for a backup of the data \
+                 directory first. If an earlier mpass init did not finish, move \
+                 the file to another folder and run mpass init again.",
+                left.display()
             )));
         }
-    }
-    if exists(sk_path)? {
-        return Err(CoreError::Io(format!(
-            "{} already exists but there is no vault.db; if it is left from an \
-             incomplete initialization, move it away and run mpass init again",
-            sk_path.display()
-        )));
     }
     Ok(())
 }
@@ -822,7 +843,12 @@ mod tests {
                     .collect()
             };
             let before = contents();
-            assert!(matches!(init(&dir), Err(CoreError::Io(_))), "{removed:?}");
+            let error = init(&dir).unwrap_err();
+            if removed.is_empty() {
+                assert!(matches!(error, CoreError::Io(_)), "{removed:?}");
+            } else {
+                assert!(matches!(error, CoreError::IncompleteInit(_)), "{removed:?}");
+            }
             assert_eq!(contents(), before, "{removed:?}");
         }
     }

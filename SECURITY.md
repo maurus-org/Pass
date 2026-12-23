@@ -63,8 +63,10 @@ does not provide these protections yet.
 ## Memory and process hygiene
 
 - Secrets are held in zeroizing wrappers and wiped on drop.
-- Core dumps and same-user ptrace are disabled at startup; secret buffers are
-  locked in memory where the OS allows it, with a warning if not.
+- Core dumps and same-user ptrace are disabled at startup. All memory is locked
+  against swapping, but only if the system sets no limit on locked memory. With
+  a limit (the usual default) nothing is locked, because that would break
+  unlocking or crash the program, and `mpass init` warns.
 - The master password is read from `/dev/tty` without echo, never from
   arguments or the environment, and never logged.
 - Errors never include secret material, and decryption failures do not say
@@ -83,8 +85,8 @@ does not provide these protections yet.
 
 - Memory wiping is best-effort. Some upstream crates leave transient stack
   copies that we cannot wipe, for example the per-nonce HChaCha20 subkey in
-  `chacha20`. The planned mitigation is disabling core dumps and locking secret
-  memory (`mlock`), Task 11 of the Phase 1 plan.
+  `chacha20`. Core dumps are disabled, and memory is locked where the system sets
+  no limit on it, to keep them off the disk.
   Other known residues:
   - `hmac`/`hkdf` (no zeroize hooks in `hkdf`): the padded HMAC key block, the
     inner hash, and the HKDF-Expand `okm`/`prev` output blocks are left as
@@ -94,7 +96,23 @@ does not provide these protections yet.
     TOTP seed, or its hash if the seed is longer than the block) and the HMAC
     output stay on the stack.
   - The `unicode-normalization` iterator's small internal buffers used while
-    NFC-normalising the master password.
+    NFC-normalising the master password or checking a new one.
+  - What is typed at a prompt also passes through the kernel's terminal buffers,
+    which a program cannot wipe.
+- A signal sent by another program (`kill`) during a password prompt ends `mpass`
+  at once and can leave the terminal's echo off; `stty sane` turns it on again.
+  Ctrl-C is handled and restores it.
+- If something else turns the echo on during a password prompt, for example a
+  shell that resumes a stopped `mpass`, it is turned off again within about
+  0.2 seconds. What is typed in between is shown.
+- Two programs that prompt on the same terminal at once, such as two `mpass`
+  commands, get in each other's way. Either may receive what was meant for the
+  other. Whichever ends first restores the settings it found, so the echo can
+  come back for about 0.2 seconds during the other's prompt, or stay off after
+  both. Run one at a time per terminal.
+- A new master password needs 12 characters and is checked against a list of
+  29,951 common ones of that length. This does not measure strength: many weak
+  passwords are not on the list.
 
 ## Local threat model (Phase 1)
 

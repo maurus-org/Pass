@@ -21,6 +21,20 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace
+      # These need root and an unlimited memlock limit. Only the finished test
+      # binary runs as root, never cargo, so no build file belongs to root.
+      - name: Memory-locking tests without a limit
+        shell: bash
+        run: |
+          bin=$(cargo test --locked -p mpass --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "mpass" and .profile.test) | .executable')
+          sudo env MPASS_TEST_MUST_RUN=1 prlimit --memlock=unlimited:unlimited -- "$bin" \
+            --exact --test-threads=1 \
+            hygiene::tests::unlimited_memlock_locks_everything \
+            hygiene::tests::memory_is_locked_only_without_a_limit |
+            tee "$RUNNER_TEMP/memlock.txt"
+          # A renamed test would otherwise pass by not running.
+          grep -q '2 passed' "$RUNNER_TEMP/memlock.txt"
       - run: cargo build --release --locked -p mpass
 
   deny:

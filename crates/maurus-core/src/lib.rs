@@ -25,3 +25,9 @@ pub use totp::totp_now;
 pub use vault_log::{
     EntryBody, ItemState, LogEntry, LogState, MetaState, VerifiedLog, item_hash, verify_chain,
 };
+
+// What a client needs to call this crate, so that it never depends on
+// `maurus-crypto` itself.
+pub use maurus_crypto::{KdfParams, SecretKey};
+pub use secrecy::{ExposeSecret, SecretString};
+pub use zeroize::Zeroizing;

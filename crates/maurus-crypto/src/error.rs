@@ -16,6 +16,9 @@ pub enum CryptoError {
     InvalidEncoding,
     /// A signature did not verify.
     BadSignature,
+    /// The memory for Argon2id could not be allocated. Reveals nothing: how
+    /// much is needed follows from the public parameters.
+    OutOfMemory,
 }
 
 impl fmt::Display for CryptoError {
@@ -24,6 +27,7 @@ impl fmt::Display for CryptoError {
             Self::Decrypt | Self::BadSignature => "decryption or verification failed",
             Self::InvalidParams => "invalid parameters",
             Self::InvalidEncoding => "invalid encoding",
+            Self::OutOfMemory => "not enough memory",
         })
     }
 }
