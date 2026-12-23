@@ -70,6 +70,13 @@ does not provide these protections yet.
 - Errors never include secret material, and decryption failures do not say
   which check failed.
 
+## Known limitations
+
+- Memory wiping is best-effort. Some upstream crates leave transient stack
+  copies that we cannot wipe, for example the per-nonce HChaCha20 subkey in
+  `chacha20`. The planned mitigation is disabling core dumps and locking secret
+  memory (`mlock`), Task 11 of the Phase 1 plan.
+
 ## Local threat model (Phase 1)
 
 - **In scope:** theft of the disk or the database file; other users on the same

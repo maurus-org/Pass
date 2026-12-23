@@ -20,6 +20,9 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "zero
 hkdf = "0.13"
 sha2 = "0.11"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+# Not used directly. Present only to turn on `zeroize` for the MAC inside
+# chacha20poly1305, which does not forward that feature.
+poly1305 = { version = "0.9", default-features = false, features = ["zeroize"] }
 # DHKEM-X25519-HKDF-SHA256 (x25519 pulls in hkdfsha2) and ChaCha20-Poly1305.
 hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
 x25519-dalek = "3"

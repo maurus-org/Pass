@@ -11,3 +11,8 @@ workspace = true
 [features]
 # Weakened parameters for tests only. Never enable in a production build.
 test-util = []
+
+[dependencies]
+chacha20poly1305.workspace = true
+poly1305.workspace = true
+zeroize.workspace = true
