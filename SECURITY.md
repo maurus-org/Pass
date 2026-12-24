@@ -70,7 +70,8 @@ Not protected against:
 ### Files and backups
 
 - Without any password, the database shows the number of vaults and items (deleted ones
-  too), how often each was changed, its rough size, and the public keys.
+  too), how often each was changed, its rough size, and the public keys. It does not record
+  when anything was changed; the file system shows when the file last was.
 - Someone who can edit the database can do the following unnoticed, because the newest
   log head is stored in the same file and is not authenticated:
   - undo the newest changes of a vault, or put a whole vault back to the state in an old

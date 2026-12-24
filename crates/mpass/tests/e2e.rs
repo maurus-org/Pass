@@ -1327,13 +1327,12 @@ fn e2e_unusable_database() {
     // Another schema version.
     let key = b"schema_version\0\0\0";
     let at = good.windows(key.len()).position(|w| w == key).unwrap();
-    let mut newer = good.clone();
-    newer[at + key.len()] = 2;
-    check(
-        &newer,
-        1,
-        &["made by another version of mpass; update mpass"],
-    );
+    for version in [1, 3] {
+        let mut other = good.clone();
+        other[at + key.len()] = version;
+        let text = "made by another version of mpass, an older or a newer one";
+        check(&other, 1, &[text, "It is not damaged: keep it."]);
+    }
 
     // A database of ours without an account.
     let empty = home.tmp.path().join("empty.db");

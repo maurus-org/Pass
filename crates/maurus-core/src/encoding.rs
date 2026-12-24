@@ -29,13 +29,16 @@ pub fn encode_item(item: &ItemV1) -> Zeroizing<Vec<u8>> {
 /// Decodes the output of [`encode_item`].
 ///
 /// # Errors
-/// [`CoreError::InvalidInput`] for an unknown version, a malformed item,
-/// trailing bytes or any other non-canonical encoding.
+/// [`CoreError::UnsupportedVersion`] for an unknown version;
+/// [`CoreError::InvalidInput`] for a malformed item, trailing bytes or any
+/// other non-canonical encoding.
 pub fn decode_item(bytes: &[u8]) -> Result<ItemV1, CoreError> {
     const INVALID: CoreError = CoreError::InvalidInput("invalid item encoding");
 
-    let Some((&SCHEMA_V1, body)) = bytes.split_first() else {
-        return Err(INVALID);
+    let body = match bytes.split_first() {
+        Some((&SCHEMA_V1, body)) => body,
+        Some(_) => return Err(CoreError::UnsupportedVersion),
+        None => return Err(INVALID),
     };
     let item = postcard::from_bytes(body).map_err(|_| INVALID)?;
     // postcard is lenient (over-long varints, trailing bytes), so only the
@@ -107,7 +110,7 @@ mod tests {
         for version in [0, 2, 255] {
             let mut bytes = encode_item(&note());
             bytes[0] = version;
-            assert_eq!(decode_item(&bytes), Err(INVALID));
+            assert_eq!(decode_item(&bytes), Err(CoreError::UnsupportedVersion));
         }
     }
 

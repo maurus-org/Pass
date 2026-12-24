@@ -16,7 +16,9 @@
 //! - that no table mentions a vault whose own row is missing, whenever all
 //!   vaults are read or something is not found.
 //!
-//! Any failure is [`CoreError::Integrity`]. Writes verify first, then store the
+//! Any failure is [`CoreError::Integrity`]. An item that passes all of this but
+//! has an encoding that this version does not know is
+//! [`CoreError::UnsupportedVersion`]. Writes verify first, then store the
 //! row, the new signed log entry and the new head in one transaction. An `Err`
 //! means the change was not made; once it is committed, the result is `Ok`. The
 //! one exception is a disk failure during the commit itself
@@ -24,12 +26,13 @@
 //!
 //! [`CoreError::Integrity`]: crate::CoreError::Integrity
 //! [`CoreError::Io`]: crate::CoreError::Io
+//! [`CoreError::UnsupportedVersion`]: crate::CoreError::UnsupportedVersion
 //!
 //! The local account is the only member in Phase 1. Places that assume this
 //! are marked "Phase 1".
 
 mod account;
-mod items;
+pub(crate) mod items;
 mod meta;
 pub(crate) mod vaults;
 mod verify;
@@ -212,16 +215,6 @@ impl fmt::Debug for ItemSummary {
             .field("urls", &format_args!("[{} redacted]", urls.len()))
             .finish()
     }
-}
-
-/// Seconds since the Unix epoch, for the informational `created`/`updated`
-/// columns. Not used for any security decision.
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

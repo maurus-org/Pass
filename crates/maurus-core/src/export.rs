@@ -879,7 +879,7 @@ mod tests {
         let counted = tries.clone();
         BEFORE_EACH_VAULT.set(Some(Box::new(move || {
             let error = writer
-                .execute("UPDATE items SET updated = updated + 1", [])
+                .execute("UPDATE items SET revision = revision + 1", [])
                 .expect_err("another connection could write");
             assert_eq!(
                 error.sqlite_error_code(),

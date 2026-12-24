@@ -7,14 +7,16 @@ use zeroize::Zeroizing;
 
 use super::vaults::{all_vaults, load_live_vault};
 use super::verify::{VerifiedVault, append, load_vault, require_vault_rows, vault_key};
-use super::{
-    ITEM_TOO_LARGE, ItemSummary, KeyCache, MAX_ITEM_PLAINTEXT, Me, Session, StoredItem, now,
-};
+use super::{ITEM_TOO_LARGE, ItemSummary, KeyCache, MAX_ITEM_PLAINTEXT, Me, Session, StoredItem};
 use crate::model::{Counts, check_counts, check_item, check_values};
 use crate::{
     CoreError, EntryBody, Id, ItemId, ItemKind, ItemRow, ItemV1, Tx, VaultId, decode_item,
     encode_item, item_hash,
 };
+
+/// Said of an id by which an item cannot be told from another one.
+pub(crate) const SAME_ID_TWICE: CoreError =
+    CoreError::Integrity("two items in different vaults have the same id");
 
 impl Session {
     /// Adds `item` to `vault`: the item row and its `ItemCreate` log entry in
@@ -102,7 +104,6 @@ impl Session {
                 sealed_item_key,
                 sealed_content,
                 author_id: me.id,
-                updated: now(),
                 ..row
             })?;
             append(
@@ -145,7 +146,6 @@ impl Session {
                 sealed_item_key: Vec::new(),
                 sealed_content: Vec::new(),
                 author_id: me.id,
-                updated: now(),
                 deleted: true,
                 ..row
             })?;
@@ -168,7 +168,8 @@ impl Session {
     /// # Errors
     /// [`CoreError::NotFound`] for a missing or deleted item;
     /// [`CoreError::Integrity`] if its vault fails verification or the item
-    /// does not decrypt to a valid item.
+    /// does not decrypt to a valid item; [`CoreError::UnsupportedVersion`] if
+    /// a newer version of this program wrote it.
     pub fn get_item(&mut self, id: ItemId) -> Result<StoredItem, CoreError> {
         let (store, cache, me) = self.parts();
         store.tx(|tx| {
@@ -284,20 +285,34 @@ pub(super) fn insert_item(
 ) -> Result<(ItemId, EntryBody), CoreError> {
     let plaintext = encode_checked(item)?;
     let item_id = Id::random();
-    // `put_item` would replace it.
-    if tx.get_item(item_id)?.is_some() {
+    // `put_item` would replace it in this vault, and in another one it would make
+    // both items impossible to find by their id.
+    if !tx.vaults_with_item(item_id)?.is_empty() {
         return Err(CoreError::Integrity("item id is already in use"));
     }
+    let body = insert_encoded(tx, me, vault, item_id, key_version, vault_key, &plaintext)?;
+    Ok((item_id, body))
+}
+
+/// [`insert_item`] for an item that is already encoded and has an id.
+fn insert_encoded(
+    tx: &Tx<'_>,
+    me: &Me<'_>,
+    vault: VaultId,
+    item_id: ItemId,
+    key_version: u32,
+    vault_key: &VaultKey,
+    plaintext: &[u8],
+) -> Result<EntryBody, CoreError> {
     let item_key = ItemKey::generate(vault.0, item_id.0);
     let sealed_item_key = seal_item_key(vault_key, &item_key)?;
-    let sealed_content = seal_content(&item_key, 1, &plaintext);
+    let sealed_content = seal_content(&item_key, 1, plaintext);
     let body = EntryBody::ItemCreate {
         item_id,
         revision: 1,
         key_version,
         item_hash: item_hash(&sealed_item_key, &sealed_content),
     };
-    let time = now();
     tx.put_item(&ItemRow {
         id: item_id,
         vault_id: vault,
@@ -306,11 +321,9 @@ pub(super) fn insert_item(
         sealed_item_key,
         sealed_content,
         author_id: me.id,
-        created: time,
-        updated: time,
         deleted: false,
     })?;
-    Ok((item_id, body))
+    Ok(body)
 }
 
 /// What [`Session::live_vaults`] returns.
@@ -331,19 +344,27 @@ fn ignoring_case(a: &str, b: &str) -> Ordering {
 ///
 /// Without a row the item is only [`CoreError::NotFound`] if no vault's log
 /// records it.
+///
+/// Phase 1: only this account writes, and never gives two items the same id, so
+/// one that is in two vaults is [`CoreError::Integrity`]. Which one is meant
+/// must not be guessed.
 fn load_live_item(
     tx: &Tx<'_>,
     me: &Me<'_>,
     cache: &mut KeyCache,
     id: ItemId,
 ) -> Result<(VerifiedVault, ItemRow), CoreError> {
-    let Some(row) = tx.get_item(id)? else {
-        // Fails with Integrity if a log records an item that has no row, so
-        // a withheld item is never reported as one that does not exist.
-        all_vaults(tx, me, cache)?;
-        return Err(CoreError::NotFound);
+    let vault = match tx.vaults_with_item(id)?[..] {
+        [] => {
+            // Fails with Integrity if a log records an item that has no row, so
+            // a withheld item is never reported as one that does not exist.
+            all_vaults(tx, me, cache)?;
+            return Err(CoreError::NotFound);
+        }
+        [vault] => vault,
+        _ => return Err(SAME_ID_TWICE),
     };
-    let verified = load_vault(tx, me, cache, row.vault_id)?;
+    let verified = load_vault(tx, me, cache, vault)?;
     // The row as verified with its vault, read in the same transaction.
     let row = verified
         .items
@@ -392,7 +413,11 @@ pub(super) fn open_item(
         open_item_key(vault_key, &row.id.0, &row.sealed_item_key).map_err(|_| UNREADABLE)?;
     let plaintext =
         open_content(&item_key, row.revision, &row.sealed_content).map_err(|_| UNREADABLE)?;
-    decode_item(plaintext.expose()).map_err(|_| CoreError::Integrity("item content is malformed"))
+    decode_item(plaintext.expose()).map_err(|error| match error {
+        // It is what its author signed, so it is not damaged.
+        CoreError::UnsupportedVersion => error,
+        _ => CoreError::Integrity("item content is malformed"),
+    })
 }
 
 /// The listing fields of an item. The item, with its secrets, is dropped
@@ -423,4 +448,94 @@ fn matches(summary: &ItemSummary, query: &str) -> bool {
             .urls
             .iter()
             .any(|url| url.to_lowercase().contains(query))
+}
+
+#[cfg(test)]
+mod tests {
+    use maurus_crypto::KdfParams;
+    use secrecy::SecretString;
+
+    use super::*;
+    use crate::DataDir;
+
+    fn session() -> (tempfile::TempDir, Session, VaultId) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = DataDir {
+            root: tmp.path().join("data"),
+        };
+        let password = SecretString::from("pw".to_owned());
+        let (mut session, _) = Session::init(&dir, &password, KdfParams::MINIMUM).unwrap();
+        let vault = session.list_vaults().unwrap()[0].0;
+        (tmp, session, vault)
+    }
+
+    fn note(title: &str) -> ItemV1 {
+        ItemV1 {
+            title: title.to_owned(),
+            kind: ItemKind::Note,
+            notes: String::new().into(),
+            fields: Vec::new(),
+        }
+    }
+
+    /// Adds an item, signed like any other, with an id and an encoding of the
+    /// test's choice.
+    fn add_encoded(session: &mut Session, vault: VaultId, id: ItemId, plaintext: &[u8]) {
+        let (store, cache, me) = session.parts();
+        store
+            .tx(|tx| {
+                let verified = load_live_vault(tx, &me, cache, vault)?;
+                let key = vault_key(cache, vault, 1, &verified.log)?;
+                let body = insert_encoded(tx, &me, vault, id, 1, key, plaintext)?;
+                append(tx, &me, &verified, body)
+            })
+            .unwrap();
+    }
+
+    /// Both are signed, so each vault alone is in order.
+    #[test]
+    fn item_id_in_two_vaults_is_never_guessed() {
+        let (_tmp, mut session, first) = session();
+        let second = session.create_vault("Work").unwrap();
+        let id = session.add_item(first, &note("mine")).unwrap();
+        add_encoded(&mut session, second, id, &encode_item(&note("other")));
+
+        // Neither has taken the place of the other.
+        let listed = session.list_items(None, None).unwrap();
+        let listed: Vec<_> = listed.iter().map(|i| (i.vault, &*i.title)).collect();
+        assert_eq!(listed, [(first, "mine"), (second, "other")]);
+
+        assert_eq!(session.get_item(id).unwrap_err(), SAME_ID_TWICE);
+        let changed = note("changed");
+        assert_eq!(session.update_item(id, 1, &changed), Err(SAME_ID_TWICE));
+        assert_eq!(session.delete_item(id, 1), Err(SAME_ID_TWICE));
+        let prefix = &id.to_string()[..8];
+        assert_eq!(session.resolve_item(prefix), Err(SAME_ID_TWICE));
+        let titles: Vec<_> = session.list_items(None, None).unwrap();
+        assert_eq!(titles.len(), 2);
+        assert!(titles.iter().all(|item| item.title != "changed"));
+    }
+
+    #[test]
+    fn item_of_an_unknown_encoding_is_not_damaged() {
+        let (_tmp, mut session, vault) = session();
+        let mut newer = encode_item(&note("newer"));
+        newer[0] = 2;
+        let id = Id([7; 16]);
+        add_encoded(&mut session, vault, id, &newer);
+        const UNKNOWN: CoreError = CoreError::UnsupportedVersion;
+        assert_eq!(session.get_item(id).unwrap_err(), UNKNOWN);
+        assert_eq!(session.list_items(None, None).unwrap_err(), UNKNOWN);
+        assert_eq!(session.update_item(id, 1, &note("x")), Err(UNKNOWN));
+        // It can still be deleted.
+        session.delete_item(id, 1).unwrap();
+        assert!(session.list_items(None, None).unwrap().is_empty());
+
+        // With the known version byte, anything else wrong is damage.
+        add_encoded(&mut session, vault, Id([8; 16]), &[1, 0xff]);
+        assert_eq!(
+            session.list_items(None, None).unwrap_err(),
+            CoreError::Integrity("item content is malformed")
+        );
+    }
 }

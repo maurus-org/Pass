@@ -855,6 +855,48 @@ fn deleted_log_row_detected() {
     assert_integrity(session.list_vaults());
 }
 
+/// The column by which the log is read is not signed. Were it not compared with
+/// the number in the entry, the next one would be stored before the entry that
+/// it follows, and nothing could be read any more.
+#[test]
+fn moved_log_row_is_refused_before_any_write() {
+    let (f, mut session, _sk) = init();
+    let (a, _b) = two_items(&mut session);
+    let vault = personal(&mut session);
+    let conn = raw(&data_root(&f));
+    let rows = || -> Vec<(i64, Vec<u8>)> {
+        let mut rows = conn
+            .prepare("SELECT seq, entry FROM vault_log ORDER BY seq")
+            .unwrap();
+        let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    let last = rows().len() as i64 - 1;
+    let move_row = |from: i64, to: i64| {
+        let sql = "UPDATE vault_log SET seq = ?2 WHERE seq = ?1";
+        assert_eq!(conn.execute(sql, [from, to]).unwrap(), 1);
+    };
+    // The order of the entries stays the same.
+    move_row(last, 1000);
+    let before = rows();
+
+    const REASON: &str = "position of a vault log entry";
+    assert_integrity_reason(session.add_item(vault, &note("x")), REASON);
+    assert_integrity_reason(session.update_item(a, 1, &note("x")), REASON);
+    assert_integrity_reason(session.delete_item(a, 1), REASON);
+    assert_integrity_reason(session.rename_vault(vault, "x"), REASON);
+    assert_integrity_reason(session.create_vault("x"), REASON);
+    assert_integrity_reason(session.get_item(a), REASON);
+    assert_integrity_reason(session.list_vaults(), REASON);
+    assert!(rows() == before);
+
+    // Nothing was lost.
+    move_row(1000, last);
+    assert_eq!(session.get_item(a).unwrap().revision, 1);
+    session.add_item(vault, &note("x")).unwrap();
+    session.list_items(None, None).unwrap();
+}
+
 #[test]
 fn rollback_of_log_detected_via_stored_head() {
     let (f, mut session, _sk) = init();
@@ -1069,7 +1111,7 @@ fn any_table_betrays_a_missing_vault_row() {
             "INSERT OR IGNORE INTO vault_heads VALUES (?1, 1, zeroblob(32))",
             "INSERT OR IGNORE INTO vault_key_wraps VALUES
                  (?1, 1, ?1, zeroblob(32), 3, zeroblob(32), x'', ?1, zeroblob(64))",
-            "INSERT OR IGNORE INTO items VALUES (?1, ?1, 1, 1, x'', x'', ?1, 0, 0, 0)",
+            "INSERT OR IGNORE INTO items VALUES (?1, ?1, 1, 1, x'', x'', ?1, 0)",
         ] {
             conn.execute(sql, [work.0]).unwrap();
         }
@@ -1267,6 +1309,53 @@ fn item_moved_to_another_vault_detected() {
     .unwrap();
     assert_integrity(session.get_item(a));
     assert_integrity(session.list_items(Some(work), None));
+}
+
+/// The row is found by its id in both vaults, and must not be taken from the
+/// wrong one.
+#[test]
+fn item_copied_to_another_vault_detected() {
+    let (f, mut session, _sk) = init();
+    let (a, b) = two_items(&mut session);
+    let work = session.create_vault("Work").unwrap();
+    let conn = raw(&data_root(&f));
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE copy AS SELECT * FROM items WHERE id = x'{a}';
+         UPDATE copy SET vault_id = x'{work}';
+         INSERT INTO items SELECT * FROM copy;"
+    ))
+    .unwrap();
+    assert_integrity(session.get_item(a));
+    assert_integrity(session.update_item(a, 1, &note("x")));
+    assert_integrity(session.delete_item(a, 1));
+    assert_integrity(session.list_items(None, None));
+    // The other vault is not affected.
+    session.get_item(b).unwrap();
+    let live: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM items WHERE id = ?1 AND revision = 1 AND deleted = 0",
+            [a.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(live, 2);
+}
+
+/// They would tell whoever has the disk when each item was used.
+#[test]
+fn database_holds_no_times() {
+    let (f, mut session, _sk) = init();
+    two_items(&mut session);
+    let conn = raw(&data_root(&f));
+    let mut columns = conn
+        .prepare(
+            "SELECT t.name || '.' || c.name FROM sqlite_schema t, pragma_table_info(t.name) c
+             WHERE t.type = 'table' AND c.name IN ('created', 'updated')",
+        )
+        .unwrap();
+    let columns = columns.query_map([], |r| r.get(0)).unwrap();
+    let columns: Vec<String> = columns.collect::<Result<_, _>>().unwrap();
+    assert!(columns.is_empty(), "{columns:?}");
 }
 
 #[test]

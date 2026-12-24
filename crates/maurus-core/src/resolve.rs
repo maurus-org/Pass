@@ -1,6 +1,9 @@
 //! Finding an item from what a user typed: an id prefix, a title or part of
 //! one.
 
+use std::collections::BTreeSet;
+
+use crate::session::items::SAME_ID_TWICE;
 use crate::{CoreError, ItemId, ItemSummary, Session};
 
 /// The shortest id prefix accepted, in hexadecimal digits.
@@ -20,8 +23,9 @@ impl Session {
     /// # Errors
     /// [`CoreError::Ambiguous`] with the matches if a step matches more than one
     /// item; [`CoreError::NotFound`] if nothing
-    /// matches; [`CoreError::InvalidInput`] for an empty query; errors of
-    /// [`Session::list_items`].
+    /// matches; [`CoreError::InvalidInput`] for an empty query;
+    /// [`CoreError::Integrity`] if two that match have the same id, by which
+    /// nobody could tell which one is meant; errors of [`Session::list_items`].
     pub fn resolve_item(&mut self, query: &str) -> Result<ItemId, CoreError> {
         if query.trim().is_empty() {
             return Err(CoreError::InvalidInput("empty item name"));
@@ -49,6 +53,10 @@ fn resolve(items: &[ItemSummary], query: &str) -> Result<ItemId, CoreError> {
             [] => {}
             [one] => return Ok(one.id),
             many => {
+                let ids: BTreeSet<ItemId> = many.iter().map(|item| item.id).collect();
+                if ids.len() < many.len() {
+                    return Err(SAME_ID_TWICE);
+                }
                 return Err(CoreError::Ambiguous(
                     many.iter().map(|item| (*item).clone()).collect(),
                 ));
@@ -92,6 +100,17 @@ mod tests {
             matches!(resolve(&items, "a"), Err(CoreError::Ambiguous(found)) if found.len() == 3)
         );
         assert_eq!(resolve(&items, "zzz"), Err(CoreError::NotFound));
+    }
+
+    #[test]
+    fn same_id_in_two_vaults_is_refused() {
+        let mut other = item(0x11, "Mail");
+        other.vault = Id([9; 16]);
+        let items = [item(0x11, "mail"), other, item(0x22, "Bank")];
+        for query in ["1111", "Mail", "ai"] {
+            assert_eq!(resolve(&items, query), Err(SAME_ID_TWICE), "{query}");
+        }
+        assert_eq!(resolve(&items, "bank"), Ok(Id([0x22; 16])));
     }
 
     #[test]

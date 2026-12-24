@@ -75,8 +75,17 @@ pub(super) fn load_vault(
     let entries = tx
         .load_log(vault_id)?
         .iter()
-        .map(|bytes| LogEntry::from_bytes(bytes))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|(seq, bytes)| {
+            let entry = LogEntry::from_bytes(bytes)?;
+            // The column is not signed, but says where the next entry goes.
+            if *seq != entry.seq {
+                return Err(CoreError::Integrity(
+                    "position of a vault log entry does not match the entry",
+                ));
+            }
+            Ok(entry)
+        })
+        .collect::<Result<Vec<_>, CoreError>>()?;
     let log = verify_chain(
         &entries,
         vault_id,

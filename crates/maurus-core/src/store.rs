@@ -26,16 +26,17 @@ use crate::{AccountId, CoreError, Id, ItemId, Level, VaultId};
 
 const MIGRATION: &str = include_str!("migrations/0001_init.sql");
 /// The `meta.schema_version` this build reads and writes.
-const SCHEMA_VERSION: [u8; 4] = 1u32.to_be_bytes();
+const SCHEMA_VERSION: [u8; 4] = 2u32.to_be_bytes();
 /// "MPS1", as set by the migration.
 const APPLICATION_ID: i64 = 0x4D50_5331;
 const ABORTED: CoreError = CoreError::Integrity("transaction aborted");
 const ALL_ITEMS: &str = "SELECT id, vault_id, revision, key_version, sealed_item_key,
-        sealed_content, author_id, created, updated, deleted
-    FROM items ORDER BY id";
+        sealed_content, author_id, deleted
+    FROM items ORDER BY id, vault_id";
 const VAULT_ITEMS: &str = "SELECT id, vault_id, revision, key_version, sealed_item_key,
-        sealed_content, author_id, created, updated, deleted
+        sealed_content, author_id, deleted
     FROM items WHERE vault_id = ?1 ORDER BY id";
+const VAULTS_WITH_ITEM: &str = "SELECT vault_id FROM items WHERE id = ?1 ORDER BY vault_id";
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 const NOT_A_VAULT: CoreError =
@@ -98,7 +99,7 @@ pub struct WrapRow {
 /// The latest revision of an item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemRow {
-    /// The item.
+    /// The item. Unique only in its vault.
     pub id: ItemId,
     /// The vault that holds it.
     pub vault_id: VaultId,
@@ -112,10 +113,6 @@ pub struct ItemRow {
     pub sealed_content: Vec<u8>,
     /// Who wrote this revision.
     pub author_id: AccountId,
-    /// Creation time, as given by the caller.
-    pub created: i64,
-    /// Time of this revision, as given by the caller.
-    pub updated: i64,
     /// Whether the item is deleted.
     pub deleted: bool,
 }
@@ -543,19 +540,19 @@ impl Tx<'_> {
         )
     }
 
-    /// Stores an item. Its vault must be stored already.
+    /// Stores an item. Its vault must be stored already. An item with the same id
+    /// in another vault is another item, and stays as it is.
     pub fn put_item(&self, row: &ItemRow) -> Result<(), CoreError> {
         self.execute(
             "INSERT INTO items
                  (id, vault_id, revision, key_version, sealed_item_key, sealed_content,
-                  author_id, created, updated, deleted)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT (id) DO UPDATE SET
-                 vault_id = excluded.vault_id, revision = excluded.revision,
+                  author_id, deleted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (vault_id, id) DO UPDATE SET
+                 revision = excluded.revision,
                  key_version = excluded.key_version,
                  sealed_item_key = excluded.sealed_item_key,
                  sealed_content = excluded.sealed_content, author_id = excluded.author_id,
-                 created = excluded.created, updated = excluded.updated,
                  deleted = excluded.deleted",
             params![
                 row.id.0,
@@ -565,26 +562,19 @@ impl Tx<'_> {
                 row.sealed_item_key,
                 row.sealed_content,
                 row.author_id.0,
-                row.created,
-                row.updated,
                 row.deleted,
             ],
         )?;
         Ok(())
     }
 
-    /// One item, deleted or not.
-    pub fn get_item(&self, item: ItemId) -> Result<Option<ItemRow>, CoreError> {
-        self.get(
-            "SELECT id, vault_id, revision, key_version, sealed_item_key, sealed_content,
-                    author_id, created, updated, deleted
-             FROM items WHERE id = ?1",
-            params![item.0],
-            item_row,
-        )
+    /// The vaults that have an item with this id, deleted or not, ordered by id.
+    pub fn vaults_with_item(&self, item: ItemId) -> Result<Vec<VaultId>, CoreError> {
+        self.list(VAULTS_WITH_ITEM, params![item.0], |row| id(row, 0))
     }
 
-    /// The items of `vault`, or of every vault, ordered by id.
+    /// The items of `vault`, or of every vault, ordered by id and then
+    /// by vault.
     pub fn list_items(&self, vault: Option<VaultId>) -> Result<Vec<ItemRow>, CoreError> {
         match vault {
             Some(vault) => self.list(VAULT_ITEMS, params![vault.0], item_row),
@@ -604,13 +594,14 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// The log entries of a vault, ordered by `seq`. Gaps are for
-    /// [`crate::verify_chain`] to find.
-    pub fn load_log(&self, vault: VaultId) -> Result<Vec<Vec<u8>>, CoreError> {
+    /// The log entries of a vault, each after the `seq` it is stored under, which
+    /// orders them. That each has its own is for the caller to check: the next
+    /// entry is stored in relation to it.
+    pub fn load_log(&self, vault: VaultId) -> Result<Vec<(u64, Vec<u8>)>, CoreError> {
         self.list(
-            "SELECT entry FROM vault_log WHERE vault_id = ?1 ORDER BY seq",
+            "SELECT seq, entry FROM vault_log WHERE vault_id = ?1 ORDER BY seq",
             params![vault.0],
-            |row| row.get(0),
+            |row| Ok((unsigned(row, 0)?, row.get(1)?)),
         )
     }
 
@@ -725,9 +716,7 @@ fn item_row(row: &Row<'_>) -> rusqlite::Result<ItemRow> {
         sealed_item_key: row.get(4)?,
         sealed_content: row.get(5)?,
         author_id: id(row, 6)?,
-        created: row.get(7)?,
-        updated: row.get(8)?,
-        deleted: row.get(9)?,
+        deleted: row.get(7)?,
     })
 }
 
@@ -914,8 +903,6 @@ mod tests {
             sealed_item_key: vec![4; 72],
             sealed_content: vec![5; 100],
             author_id: Id([9; 16]),
-            created: 10,
-            updated: 11,
             deleted: false,
         }
     }
@@ -943,7 +930,7 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         assert_eq!(
-            hash, "486ebdac447c94323b302409c62ec720b6c0855cad7c7ead8e18a6228b27494b",
+            hash, "5f8914610e190de275cf3d3c632f655fdd5515dd7c53245a96c2fd5dccf2a28f",
             "the schema is now:\n{text}"
         );
     }
@@ -1065,7 +1052,7 @@ mod tests {
         open_crafted(
             "PRAGMA application_id = 1297109809;
              CREATE VIRTUAL TABLE meta USING fts5(key, value);
-             INSERT INTO meta VALUES ('schema_version', x'00000001');",
+             INSERT INTO meta VALUES ('schema_version', x'00000002');",
         );
     }
 
@@ -1087,10 +1074,7 @@ mod tests {
     fn open_rejects_altered_column() {
         open_crafted(&altered("sealed_keys BLOB NOT NULL", "sealed_keys BLOB"));
         open_crafted(&altered("CHECK (level IN (1, 2, 3))", ""));
-        open_crafted(&altered(
-            "CREATE INDEX items_by_vault ON items (vault_id, id);",
-            "",
-        ));
+        open_crafted(&altered("PRIMARY KEY (vault_id, id)", "PRIMARY KEY (id)"));
     }
 
     #[test]
@@ -1175,25 +1159,38 @@ mod tests {
     }
 
     #[test]
-    fn items_of_a_vault_are_found_by_index() {
+    fn items_are_found_by_index() {
         let (_tmp, path) = temp_db();
         let store = Store::create(&path).unwrap();
-        let plan: String = store
-            .conn
-            .query_row(
-                &format!("EXPLAIN QUERY PLAN {VAULT_ITEMS}"),
-                [[0u8; 16]],
-                |row| row.get(3),
-            )
-            .unwrap();
-        assert!(plan.contains("items_by_vault"), "{plan}");
+        for (query, expected) in [
+            (VAULT_ITEMS, "SEARCH items USING INDEX"),
+            // Without reading what the rows hold.
+            (VAULTS_WITH_ITEM, "SCAN items USING COVERING INDEX"),
+        ] {
+            let plan: String = store
+                .conn
+                .query_row(&format!("EXPLAIN QUERY PLAN {query}"), [[0u8; 16]], |row| {
+                    row.get(3)
+                })
+                .unwrap();
+            assert!(plan.contains(expected), "{plan}");
+        }
     }
 
     #[test]
     fn open_rejects_unknown_schema_version() {
-        const NEWER: &str = "UPDATE meta SET value = x'00000002' WHERE key = 'schema_version';";
+        const NEWER: &str = "UPDATE meta SET value = x'00000003' WHERE key = 'schema_version';";
+        const OLDER: &str = "UPDATE meta SET value = x'00000001' WHERE key = 'schema_version';";
+        // What was different in version 1.
+        const V1_ITEMS: &str = "DROP TABLE items;
+            CREATE TABLE items (
+                id BLOB NOT NULL PRIMARY KEY, created INT NOT NULL, updated INT NOT NULL
+            ) STRICT;
+            CREATE INDEX items_by_vault ON items (id);";
         for (change, expected) in [
             (NEWER.to_owned(), CoreError::UnsupportedVersion),
+            (OLDER.to_owned(), CoreError::UnsupportedVersion),
+            (format!("{OLDER} {V1_ITEMS}"), CoreError::UnsupportedVersion),
             // Another version probably has other tables too.
             (
                 format!("{NEWER} CREATE TABLE more (a INT) STRICT;"),
@@ -1269,7 +1266,7 @@ mod tests {
             .tx(|tx| {
                 assert_eq!(tx.get_account()?, None);
                 assert_eq!(tx.get_vault(v1)?, None);
-                assert_eq!(tx.get_item(i1)?, None);
+                assert_eq!(tx.vaults_with_item(i1)?, []);
                 assert_eq!(tx.get_head(v1)?, None);
                 tx.put_account(&account)?;
                 tx.put_vault(&vault(v2))?;
@@ -1304,7 +1301,15 @@ mod tests {
                 changed.sealed_content = Vec::new();
                 changed.deleted = true;
                 tx.put_item(&changed)?;
-                assert_eq!(tx.get_item(i1)?, Some(changed));
+                assert_eq!(tx.list_items(Some(v1))?, [changed.clone()]);
+
+                // The same id in another vault is another item.
+                assert_eq!(tx.vaults_with_item(i1)?, [v1]);
+                tx.put_item(&item(i1, v2))?;
+                assert_eq!(tx.vaults_with_item(i1)?, [v1, v2]);
+                assert_eq!(tx.list_items(Some(v1))?, [changed.clone()]);
+                assert_eq!(tx.list_items(Some(v2))?, [item(i1, v2), item(i2, v2)]);
+                assert_eq!(tx.list_items(None)?, [changed, item(i1, v2), item(i2, v2)]);
 
                 tx.put_head(v1, 2, &[2; 32])?;
                 assert_eq!(
@@ -1400,7 +1405,7 @@ mod tests {
             Err(CoreError::Integrity(_))
         ));
         let log = store.tx(|tx| tx.load_log(a)).unwrap();
-        assert_eq!(log, [b"zero".to_vec(), b"one".to_vec()]);
+        assert_eq!(log, [(0, b"zero".to_vec()), (1, b"one".to_vec())]);
     }
 
     #[test]
@@ -1452,7 +1457,9 @@ mod tests {
         });
         let mut store = Store::open(&path).unwrap();
         let log = store.tx(|tx| tx.load_log(vault_id)).unwrap();
-        let expected: Vec<_> = (0..100u64).map(|seq| seq.to_be_bytes().to_vec()).collect();
+        let expected: Vec<_> = (0..100u64)
+            .map(|seq| (seq, seq.to_be_bytes().to_vec()))
+            .collect();
         assert_eq!(log, expected);
         let (count, min, max): (i64, i64, i64) = store
             .conn

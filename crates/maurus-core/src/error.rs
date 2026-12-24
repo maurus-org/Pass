@@ -31,7 +31,8 @@ pub enum CoreError {
     /// Reading or writing failed. Only the text of an [`std::io::ErrorKind`]
     /// or a path may go in here, never text derived from a secret.
     Io(String),
-    /// The database was made by another version of this program.
+    /// The database, or an item in it, was made by another version of this
+    /// program, an older or a newer one.
     UnsupportedVersion,
     /// The caller passed a value that is not accepted.
     InvalidInput(&'static str),
@@ -108,9 +109,11 @@ impl fmt::Display for CoreError {
             Self::Changed => f.write_str("it was changed meanwhile"),
             Self::Busy => f.write_str("the store is busy"),
             Self::Io(cause) => write!(f, "input/output error: {cause}"),
-            Self::UnsupportedVersion => {
-                f.write_str("this vault was made by another version of mpass; update mpass")
-            }
+            Self::UnsupportedVersion => f.write_str(
+                "this vault was made by another version of mpass, an older or a newer one, and \
+                 this version cannot read it. It is not damaged: keep it. The version that made \
+                 it can open it; if that is a newer one, update mpass",
+            ),
             Self::InvalidInput(what) => f.write_str(what),
             Self::OutOfMemory => f.write_str("not enough memory"),
             Self::IncompleteInit(advice) => f.write_str(advice),
