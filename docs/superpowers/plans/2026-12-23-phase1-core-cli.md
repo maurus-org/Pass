@@ -59,7 +59,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 
 ## Review Focus
 
-1. **Wrong master password or wrong/missing Secret Key.** The user sees one message, "Could not unlock: wrong master password or Secret Key", with exit code 2. It never says which one was wrong, never panics, and leaves the files untouched. (Tests: Task 9 `unlock_wrong_password_and_wrong_secret_key_same_error`; Task 12 `e2e_wrong_password`.)
+1. **Wrong master password, or a wrong or malformed Secret Key.** The user sees one message, "Could not unlock: wrong master password or Secret Key", with exit code 2. It never says which one was wrong, never panics, and leaves the files untouched. A `secret-key` file that is **missing** is different: whether a file exists is not a secret, so the CLI says so before asking for a password and explains how to restore it (Task 12 review ruling). (Tests: Task 9 `unlock_wrong_password_and_wrong_secret_key_same_error`; Task 12 `e2e_wrong_password`, `e2e_missing_secret_key_file`.)
 2. **Corrupt or truncated `vault.db` or `secret-key`.** The app fails closed with a clear message and never rewrites or "repairs" the file. (Tests: Task 8 `open_rejects_corrupt_db`; Task 9 `unlock_rejects_malformed_secret_key_file`.)
 3. **No TTY**, for example piped stdin or cron. The password prompt refuses with "mpass needs an interactive terminal to read the master password". It never reads the password from stdin. (Test: Task 12 `e2e_no_tty_refuses`.)
 4. **No clipboard**, for example over SSH or with no Wayland/X display. `--copy` fails with "No clipboard available; use `mpass show ITEM --reveal`", exit code 3, and the secret is not printed. (`ITEM` is the literal word, so nothing from the vault is echoed.) (Test: Task 14 `copy_without_display_does_not_print_secret`.)
@@ -273,7 +273,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - `pub fn encode_item(&ItemV1) -> Zeroizing<Vec<u8>>`
     - Output is the byte `0x01` (schema version) followed by postcard.
   - `pub fn decode_item(&[u8]) -> Result<ItemV1, CoreError>`
-  - `pub enum CoreError { Locked, Crypto, Integrity(&'static str), NotFound, Ambiguous(Vec<String>), Busy, Io(String), InvalidInput(&'static str) }`
+  - `pub enum CoreError` as shipped (see `error.rs`): `Locked, Crypto, Integrity(&'static str), NotFound, Ambiguous(Vec<ItemSummary>), Busy, Changed, Io(String), InvalidInput(&'static str), OutOfMemory, IncompleteInit(String), UnsupportedVersion`
     - `Integrity` messages never contain secrets.
 - `ItemV1`'s `Debug` must redact `password`, `notes`, `totp` and hidden field values.
 
@@ -391,12 +391,13 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
       - Seals the name with `seal_vault_meta`.
     - `fn list_vaults(&mut self) -> Result<Vec<(VaultId, String)>, CoreError>`
     - `fn rename_vault(&mut self, id: VaultId, name: &str) -> Result<(), CoreError>`
-    - `fn delete_vault(&mut self, id: VaultId) -> Result<(), CoreError>` — refuses a non-empty vault with `InvalidInput("vault not empty")`.
+    - `fn get_vault(&mut self, id: VaultId) -> Result<StoredVault, CoreError>` — name and metadata revision.
+    - `fn delete_vault(&mut self, id: VaultId, seen_revision: u64) -> Result<(), CoreError>` — refuses a non-empty vault, and `Changed` if its metadata changed since the caller looked.
   - Item methods:
     - `fn add_item(&mut self, vault: VaultId, item: &ItemV1) -> Result<ItemId, CoreError>` — writes the item row and a `Create` log entry in one transaction.
-    - `fn update_item(&mut self, id: ItemId, item: &ItemV1) -> Result<(), CoreError>` — revision + 1, with a fresh nonce under the same item key; adds an `Update` entry.
-    - `fn delete_item(&mut self, id: ItemId) -> Result<(), CoreError>` — tombstone plus a `Delete` entry; overwrites the sealed content with an empty blob.
-    - `fn get_item(&mut self, id: ItemId) -> Result<ItemV1, CoreError>`
+    - `fn update_item(&mut self, id: ItemId, seen_revision: u64, item: &ItemV1) -> Result<(), CoreError>` — stores revision + 1 and an `Update` entry. If the stored revision is no longer the one the caller saw: `Changed`, and nothing is written.
+    - `fn delete_item(&mut self, id: ItemId, seen_revision: u64) -> Result<(), CoreError>` — same check; tombstone plus a `Delete` entry; the sealed content is overwritten with an empty blob.
+    - `fn get_item(&mut self, id: ItemId) -> Result<StoredItem, CoreError>` — the item, its vault and its revision.
     - `fn list_items(&mut self, vault: Option<VaultId>, query: Option<&str>) -> Result<Vec<ItemSummary>, CoreError>`
       - `pub struct ItemSummary { pub id: ItemId, pub vault: VaultId, pub title: String, pub username: Option<String>, pub urls: Vec<String> }` — never the password.
       - The query is a case-insensitive substring match on title, username and urls.
@@ -408,7 +409,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
     2. A case-insensitive exact title.
     3. A unique substring.
 
-    If more than one item matches at any step, it returns `Ambiguous(titles with id prefixes)`.
+    If more than one item matches at any step, it returns `Ambiguous` with the matching `ItemSummary`s; the CLI does the formatting.
 - **Every read verifies, before any decryption is returned:**
   - the vault log chain (`verify_chain`, with self as the only known author);
   - that the item's latest log entry matches the item row's `revision`, `key_version` and `item_hash(sealed_item_key, sealed_content)`;
@@ -475,7 +476,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 - `CoreError::IncompleteInit(String)`: replaces the `Integrity` and `Io` errors that tell the user how to recover from an interrupted `init`. It carries the instructions, never claims tampering, and says to **move files away, never to delete them**.
   - A `vault.db` without an account row counts as incomplete only if it has no vaults, log entries, stored heads, wraps or items. With any of those it is a damaged vault that may hold recoverable data: `Integrity`.
 - `maurus-core` re-exports `KdfParams`, `SecretKey`, `SecretString`, `ExposeSecret` and `Zeroizing`, so `mpass` never depends on `maurus-crypto`.
-- `pub enum CliError { NoTty, NoClipboard, NoVault, Cancelled, UnlockFailed, Harden(&'static str), Usage(String), Io(String), Core(CoreError) }` with `fn exit_code(&self) -> i32` per the table in Task 12.
+- `pub enum CliError { NoTty, NoClipboard, NoVault, NoSecretKey, NoMatch, Ambiguous, WhichVault, Conflict, Cancelled, UnlockFailed, Harden, Usage, Io, Core(CoreError) }` (see `error.rs` for the contents) with `fn exit_code(&self) -> i32` per the table in Task 12.
   - `UnlockFailed` is built only where `Session::unlock` returns `Crypto`, so a mistyped password is never reported as tampering.
 - `pub fn harden_process() -> Result<Vec<&'static str>, CliError>`, called first in `main`; the `Vec` holds warnings:
   - set the umask to 0o077;
@@ -483,12 +484,13 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - raise the soft `RLIMIT_MEMLOCK` to the hard limit, then `mlockall(CURRENT | FUTURE)` **only if that limit is unlimited**. With a finite limit lock **nothing** and return the warning `"memory locking is unavailable; secrets may reach swap"`.
   - **Why:** with a finite limit, `FUTURE` makes the 256 MiB Argon2 allocation fail, so every unlock breaks, and `CURRENT` alone can crash the process when the stack grows past the limit (both reproduced with the common 8 MiB default). At startup there are no secrets to lock yet.
   - Failure of the first two items is fatal: `CliError::Harden`. The memory-lock warning is printed by `init` only, not on every command.
-- `pub fn prompt_secret(label: &str) -> Result<SecretString, CliError>` — `/dev/tty`, no echo. If it cannot be opened: `NoTty`, "mpass needs an interactive terminal to read the master password".
-- `pub fn prompt_new_password(label: &str) -> Result<SecretString, CliError>` — asks twice; at least 12 characters; refuses anything on the bundled common list. Used for master passwords **and** export passphrases.
-- `pub fn prompt_line(label: &str) -> Result<String, CliError>` — echoes, so it is for non-secret input only.
-- `pub fn prompt_notes(label: &str) -> Result<Zeroizing<String>, CliError>` — several lines, ended by a line holding only `.`. It echoes, because a long note cannot be typed blind; the prompt says so.
+- `pub fn prompt_secret(label: &impl Piece) -> Result<SecretString, CliError>` — `/dev/tty`, no echo. If it cannot be opened: `NoTty`, "mpass needs an interactive terminal to read the master password".
+- `pub fn prompt_new_password(label: &impl Piece) -> Result<SecretString, CliError>` — asks twice; at least 12 characters; refuses anything on the bundled common list. Used for master passwords **and** export passphrases.
+- `pub fn prompt_line(label: &impl Piece) -> Result<Zeroizing<String>, CliError>` — echoes, so it is for non-secret input only.
+- `pub fn prompt_notes(label: &impl Piece) -> Result<Zeroizing<String>, CliError>` — several lines, ended by Ctrl-D (Task 12 review ruling: a `.` terminator can occur in pasted text, which then answered the next questions). It echoes, because a long note cannot be typed blind; the prompt says so. After an unfinished line Ctrl-D is needed twice. Refused lines are named only at the end, before a question about closing without them. A hang-up cancels; it never counts as the end of the notes.
+- In questions that ask for a choice, Ctrl-D asks again and never picks the default, so one press too many after notes loses nothing. In prompts for a value it cancels. Ctrl-C always cancels.
 - `main` returns an `ExitCode` and never calls `process::exit`, so the session closes, the write-ahead log is folded in and secrets are wiped.
-- `pub fn print_to_tty(text: &str) -> Result<(), CliError>` — writes to `/dev/tty`, so a redirected stdout never captures the Secret Key.
+- `pub fn print_to_tty(text: &impl Piece) -> Result<(), CliError>` — writes to `/dev/tty`, so a redirected stdout never captures the Secret Key.
 - The prompt logic takes a `BufRead + Write` seam for unit tests; the public functions bind it to `/dev/tty`.
 
 - [ ] **Step 1: Write the failing tests:** `harden_makes_process_non_dumpable`; `core_limit_zero`; `new_password_rejects_short`; `new_password_rejects_common` (`"password1234"`); `new_password_rejects_mismatch`; `argon2_allocation_failure_is_out_of_memory` (a child process with a small `RLIMIT_AS`, because overcommit can let a large request succeed); `accountless_db_with_items_is_integrity_not_incomplete`; `unlock_works_with_8_mib_memlock_limit` (a child process, dropped to a non-root user when the test runs as root, with an 8 MiB limit, hardens itself and unlocks a DEFAULT-params vault).
@@ -508,20 +510,21 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 - Consumes: `Session` (Task 9), generators (Task 10), prompts (Task 11).
 - **Commands** (clap derive):
   - `init`, `emergency-kit`
-  - `vault list|create NAME|rename VAULT NAME|delete VAULT`
+  - `vault list|create NAME|rename VAULT NAME|delete VAULT` — `delete` asks first, like `rm`.
   - `add login|note [--vault V] [--generate]`
   - `list [--vault V] [QUERY]`, `show ITEM [--reveal]`, `edit ITEM`
-  - `rm ITEM` — asks "Delete '<title>'? [y/N]".
+  - `rm ITEM` — asks "Delete <id> “<title>” (“<username>”, vault “<vault>”)? [y/N]". The id comes first and the quotes “ ” are escaped inside names, so a hostile title cannot pass for another item.
   - `gen [--length N | --words N] [--no-symbols] [--no-digits] [--no-upper]`
-  - `totp ITEM`
+  - `totp ITEM` — the code on stdout; the item and the seconds left on stderr.
 - `VAULT` is a name (exact, case-insensitive) or a hex id prefix of at least 4 characters, resolved in the CLI through `Session::list_vaults`. More than one match is an error that lists the candidates.
+- **`add` without `--vault`** uses the only vault there is; if there are several, the one called Personal if exactly one is; otherwise `--vault` is required. It names the vault before asking anything.
 - **`init` flow:**
   1. `prompt_new_password`, then `Session::init` with `KdfParams::DEFAULT`.
   2. `print_to_tty` the Secret Key with: "Write this down and keep it safe. You need it plus your master password to unlock on a new device. Losing both this key and every device means losing your account."
   3. Ask the user to retype the last group, up to 3 times. If it never matches, **delete nothing**: say the vault is ready but the Secret Key is unconfirmed, and point to `mpass emergency-kit`. Exit 0.
-- **Item input:** password, TOTP secret and hidden field values are read with `prompt_secret`, notes with `prompt_notes`. `add` and `edit` then ask "Add a custom field? [y/N]", and for each one its name, whether it is hidden, and its value. `edit` builds each new secret at full size and replaces the old one; it never appends to a secret string.
+- **Item input:** password, TOTP secret and hidden field values are read with `prompt_secret`, notes with `prompt_notes`. `add` and `edit` then ask "Add a custom field? [y/N]", and for each one its name, whether it is hidden, and its value. `edit` builds each new secret at full size and replaces the old one; it never appends to a secret string. In `edit`, Enter keeps and `-` removes (a title cannot be removed), and each prompt says so. A refused line of notes is named, and closing with lines left out needs a yes.
 - **Rendering** (`render.rs`):
-  - Every string that came out of a vault, plus every error text, goes through one function, `fn safe(&str) -> String`. It escapes C0/C1 controls (including ESC, CR and backspace), bidi controls and other zero-width characters as `\u{..}`. In notes shown with `--reveal`, newline is kept. If escaping changed a revealed secret, print a line saying so and suggest `mpass get ITEM --copy`, since the escaped text is not the real value. A shared vault can hold hostile titles that rewrite the screen or set the clipboard.
+  - Every string that came out of a vault, plus every error text, goes through one function that returns the sealed type `Safe`; output and prompt labels accept only `Safe` or literals. It escapes C0/C1 controls (including ESC, CR and backspace), bidi controls, zero-width and blank characters, unusual spaces, private-use characters and noncharacters as `\u{..}`. In notes shown with `--reveal`, newline is kept. If escaping changed a revealed secret, print a line saying so, since the escaped text is not the real value. Task 14 adds the suggestion `mpass get ITEM --copy` to that line. A shared vault can hold hostile titles that rewrite the screen or set the clipboard.
   - Without `--reveal`, `show` prints `••••••••` (fixed length) for the password, TOTP secret, notes and hidden fields, and says only that they exist.
   - `list` prints id prefix, title, username and URLs only.
   - `gen` and `totp ITEM` print their result, because that is what was asked for.
@@ -531,13 +534,13 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 | Code | Errors | Message |
 |---|---|---|
 | 0 | — | ok (also `--help` and `--version`) |
-| 1 | `Usage`, `Cancelled`, `Harden`, `NoVault`, `Io` (both), `InvalidInput`, `OutOfMemory`, `Locked` | the specific reason; `NoVault`: "No vault here yet. Run `mpass init`." |
+| 1 | `Usage`, `Cancelled`, `Harden`, `NoVault`, `WhichVault`, `Io` (both), `InvalidInput`, `OutOfMemory`, `Locked`, `UnsupportedVersion` | the specific reason; `NoVault`: "No vault here yet. Run `mpass init`." |
 | 2 | `UnlockFailed` | "Could not unlock: wrong master password or Secret Key" |
 | 3 | `NoClipboard` | per Review Focus 4 |
-| 4 | `Integrity`, and `Core(Crypto)` after unlock | "Vault integrity check failed: <static reason>. The data may be damaged or tampered with. Do not trust this vault; restore a backup copy of the data directory." |
-| 5 | `NotFound`, `Ambiguous` | with the candidates |
-| 6 | `Busy` | "vault is busy, try again" |
-| 7 | `IncompleteInit` | its own recovery instructions |
+| 4 | `Integrity`, and `Core(Crypto)` after unlock | "Vault integrity check failed: <static reason>. The data may be damaged or tampered with. Do not rely on it. Move the whole data directory aside and KEEP it, then restore a backup into an empty one." |
+| 5 | `NotFound`, `NoMatch`, `Ambiguous` | with the candidates |
+| 6 | `Busy`, `Conflict` (core `Changed`) | "vault is busy, try again", or "the vault is busy; nothing was saved" after a declined retry; `Conflict`: another `mpass` changed the item or vault meanwhile, and nothing was saved or deleted |
+| 7 | `IncompleteInit`, a missing `secret-key` file | its own recovery instructions |
 | 8 | `NoTty` | per Review Focus 3 |
 
   - Clap exits with 2 on a usage error, which would look like a failed unlock. Use `try_parse` and map its errors to 1, and help and version to 0.
