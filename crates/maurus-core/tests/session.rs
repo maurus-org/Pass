@@ -210,17 +210,35 @@ fn unlock_rejects_malformed_secret_key_file() {
     let (f, session, _sk) = init();
     drop(session);
     let sk_path = data_root(&f).join("secret-key");
+    // One character wrong: the checksum tells.
+    let mut mistyped = fs::read(&sk_path).unwrap();
+    mistyped[5] = if mistyped[5] == b'7' { b'8' } else { b'7' };
     for garbage in [
-        &b"M1-not-a-key\n"[..],
+        &mistyped[..],
+        b"M1-not-a-key\n",
         b"",
         b"\xff\xfe\x00",
         &[b'A'; 10_000][..],
     ] {
         fs::write(&sk_path, garbage).unwrap();
-        let error = Session::unlock(&f.dir, &pw(PASSWORD)).unwrap_err();
-        assert_eq!(error, CoreError::Crypto);
+        let path = sk_path.display().to_string();
+        // Whatever the password.
+        for error in [
+            Session::check_secret_key(&f.dir).unwrap_err(),
+            Session::unlock(&f.dir, &pw(PASSWORD)).unwrap_err(),
+            Session::unlock(&f.dir, &pw("wrong")).unwrap_err(),
+        ] {
+            assert_eq!(error, CoreError::BadSecretKeyFile(path.clone()));
+            assert!(!error.to_string().contains("not-a-key"));
+        }
         assert_eq!(fs::read(&sk_path).unwrap(), garbage);
     }
+    // One that is only wrong is not told apart from a wrong password.
+    let other = SecretKey::generate().to_display().to_string();
+    fs::write(&sk_path, other).unwrap();
+    Session::check_secret_key(&f.dir).unwrap();
+    let error = Session::unlock(&f.dir, &pw(PASSWORD)).unwrap_err();
+    assert_eq!(error, CoreError::Crypto);
 }
 
 #[test]

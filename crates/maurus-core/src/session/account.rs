@@ -24,7 +24,7 @@ const TEMP_PREFIX: &str = "vault.db.init-";
 /// The files SQLite may keep next to a database.
 const SIDE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// The longest `secret-key` file read. The display form is 36 characters.
-const MAX_SECRET_KEY_FILE: u64 = 128;
+const MAX_SECRET_KEY_FILE: usize = 128;
 const KDF_OUT_OF_RANGE: CoreError =
     CoreError::Integrity("stored key derivation parameters are out of range");
 
@@ -174,7 +174,11 @@ impl Session {
             Ok(store) => store,
             Err(error) => {
                 created.undo(&temp_path, &db_path, &sk_path);
-                return Err(error);
+                return Err(match error {
+                    // Whatever it was, it is undone.
+                    CoreError::OutcomeUnknown(cause) => CoreError::Io(cause),
+                    error => error,
+                });
             }
         };
         let session = Session {
@@ -193,14 +197,28 @@ impl Session {
     /// Whether `dir` holds an account, as far as can be told without the
     /// password: so that a problem [`Session::unlock`] would find anyway can
     /// be reported before the password is asked for. Does not look for the
-    /// Secret Key file.
+    /// Secret Key file ([`Session::check_secret_key`]). Returns whether changes
+    /// can be made, as far as can be told without trying.
     ///
     /// # Errors
     /// As [`Session::unlock`], but never [`CoreError::Crypto`].
-    pub fn check(dir: &DataDir) -> Result<(), CoreError> {
+    pub fn check(dir: &DataDir) -> Result<bool, CoreError> {
         let mut dir = dir.clone();
         dir.check_permissions()?;
-        open_database(&dir.db_path()).map(drop)
+        let (store, _) = open_database(&dir.db_path())?;
+        Ok(store.is_writable())
+    }
+
+    /// Whether the `secret-key` file in `dir` holds a Secret Key at all. Whether
+    /// it is the right one takes the password.
+    ///
+    /// # Errors
+    /// [`CoreError::BadSecretKeyFile`] if not; [`CoreError::Crypto`] if there is
+    /// no such file; [`CoreError::Io`] if it cannot be read or is not private.
+    pub fn check_secret_key(dir: &DataDir) -> Result<(), CoreError> {
+        let mut dir = dir.clone();
+        dir.check_permissions()?;
+        read_secret_key(&dir.secret_key_path()).map(drop)
     }
 
     /// Opens the account in `dir` with the master password and the Secret Key
@@ -213,8 +231,9 @@ impl Session {
     ///
     /// # Errors
     /// [`CoreError::Crypto`], always with the same message, for a wrong
-    /// password and for a missing, unreadable, malformed or wrong Secret Key,
-    /// or private keys that do not match the stored public keys;
+    /// password and for a missing or wrong Secret Key, or private keys that do
+    /// not match the stored public keys; [`CoreError::BadSecretKeyFile`] if the
+    /// file holds no Secret Key at all, whatever the password;
     /// [`CoreError::OutOfMemory`] if the memory for the key derivation cannot
     /// be allocated, whatever the password;
     /// [`CoreError::IncompleteInit`] for a database with neither an account
@@ -222,7 +241,7 @@ impl Session {
     /// [`CoreError::Integrity`] for one that has only lost
     /// the account, or for stored parameters out of range;
     /// [`CoreError::NotFound`] if there is no data directory or database;
-    /// [`CoreError::Io`] for insecure permissions.
+    /// [`CoreError::Io`] for insecure permissions, or a file that cannot be read.
     pub fn unlock(dir: &DataDir, password: &SecretString) -> Result<Session, CoreError> {
         let mut dir = dir.clone();
         dir.check_permissions()?;
@@ -247,7 +266,8 @@ impl Session {
     /// emergency kit.
     ///
     /// # Errors
-    /// [`CoreError::Crypto`] if the file is missing, unreadable or malformed;
+    /// [`CoreError::Crypto`] if the file is missing;
+    /// [`CoreError::BadSecretKeyFile`]; [`CoreError::Io`];
     /// [`CoreError::Integrity`] if it holds a different key than at unlock.
     pub fn secret_key(&self) -> Result<SecretKey, CoreError> {
         let secret_key = read_secret_key(&self.dir.secret_key_path())?;
@@ -267,8 +287,8 @@ impl Session {
     /// only be raised), in one transaction.
     ///
     /// `Ok` means the new password is in effect, and an `Err` that nothing
-    /// changed and the old one still is. (If the disk itself fails during the
-    /// commit, no program can tell which; keep both passwords then.)
+    /// changed and the old one still is. The one exception is
+    /// [`CoreError::OutcomeUnknown`]: keep both passwords then.
     ///
     /// After the commit the write-ahead log is truncated, so the keys sealed
     /// under the old password do not linger in it. If another connection
@@ -276,8 +296,8 @@ impl Session {
     /// [`PasswordChanged::wal_truncated`] false.
     ///
     /// # Errors
-    /// [`CoreError::Crypto`] if `old` is wrong or the Secret Key file cannot
-    /// be read; [`CoreError::InvalidInput`] if `new` is empty;
+    /// [`CoreError::Crypto`] if `old` is wrong or the Secret Key file is
+    /// missing; [`CoreError::BadSecretKeyFile`]; [`CoreError::InvalidInput`] if `new` is empty;
     /// [`CoreError::OutOfMemory`] if the memory for the key derivation cannot
     /// be allocated;
     /// [`CoreError::Changed`] if the password was changed elsewhere since
@@ -285,9 +305,8 @@ impl Session {
     /// [`CoreError::Integrity`] if the `secret-key` file was replaced or the
     /// account changed in a way that no password change does;
     /// [`CoreError::Busy`] if another process keeps the
-    /// database locked; [`CoreError::Io`] if the database cannot be read or
-    /// written, which during the commit leaves the outcome unknown (see
-    /// above).
+    /// database locked; [`CoreError::DiskFull`]; [`CoreError::ReadOnly`];
+    /// [`CoreError::Io`]; [`CoreError::OutcomeUnknown`] (see above).
     pub fn change_password(
         &mut self,
         old: &SecretString,
@@ -342,8 +361,8 @@ impl Session {
     /// changed since unlock, as by a password change elsewhere, and `password`
     /// does not open it; [`CoreError::Integrity`] if it was changed in a way
     /// that no password change does, or the Secret Key file was replaced;
-    /// [`CoreError::Crypto`] if that file cannot be read;
-    /// [`CoreError::OutOfMemory`]; [`CoreError::Busy`]; [`CoreError::Io`].
+    /// [`CoreError::Crypto`] if that file is missing;
+    /// [`CoreError::BadSecretKeyFile`]; [`CoreError::OutOfMemory`]; [`CoreError::Busy`]; [`CoreError::Io`].
     pub(crate) fn is_master_password(
         &mut self,
         password: &SecretString,
@@ -363,7 +382,7 @@ impl Session {
     /// This session's account as it is stored now: as at unlock, or as password
     /// changes since can have made it.
     fn current_account(&mut self) -> Result<AccountRow, CoreError> {
-        still_ours(self.store.tx(|tx| tx.get_account())?, &self.account)
+        still_ours(self.store.read(|tx| tx.get_account())?, &self.account)
     }
 }
 
@@ -403,7 +422,7 @@ fn open_database(db_path: &Path) -> Result<(Store, AccountRow), CoreError> {
 /// aside, if it holds no trace of a vault. Otherwise it is damaged and may
 /// hold recoverable data.
 fn load_account(store: &mut Store, db_path: &Path) -> Result<AccountRow, CoreError> {
-    store.tx(|tx| {
+    store.read(|tx| {
         if let Some(account) = tx.get_account()? {
             return Ok(account);
         }
@@ -449,27 +468,31 @@ fn open_account(
     Ok(keys)
 }
 
-/// Reads and parses the `secret-key` file. Every failure is
-/// [`CoreError::Crypto`], the same as a wrong password.
+/// Reads and parses the `secret-key` file.
+///
+/// # Errors
+/// [`CoreError::Crypto`], the same as for a wrong password, if it is missing;
+/// [`CoreError::BadSecretKeyFile`] if it does not parse; [`CoreError::Io`].
 fn read_secret_key(path: &Path) -> Result<SecretKey, CoreError> {
-    let read = || -> Option<SecretKey> {
-        let file = File::open(path).ok()?;
-        // The opened file itself: regular, private, one link.
-        let meta = file.metadata().ok()?;
-        check_private_file(path, &meta, rustix::process::geteuid().as_raw()).ok()?;
-        let mut bytes = Zeroizing::new(Vec::with_capacity(
-            usize::try_from(MAX_SECRET_KEY_FILE + 1).ok()?,
-        ));
-        file.take(MAX_SECRET_KEY_FILE + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() as u64 > MAX_SECRET_KEY_FILE {
-            return None;
-        }
-        let text = std::str::from_utf8(&bytes).ok()?;
-        SecretKey::parse(text.trim()).ok()
-    };
-    read().ok_or(CoreError::Crypto)
+    let failed = |error| io_error(&error, path);
+    let file = File::open(path).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => CoreError::Crypto,
+        _ => failed(error),
+    })?;
+    // The opened file itself: regular, private, one link.
+    let meta = file.metadata().map_err(failed)?;
+    check_private_file(path, &meta, rustix::process::geteuid().as_raw())?;
+    // One byte more than allowed, to notice a file that is too long.
+    let limit = MAX_SECRET_KEY_FILE + 1;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(limit));
+    file.take(limit as u64)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    Some(&bytes[..])
+        .filter(|bytes| bytes.len() <= MAX_SECRET_KEY_FILE)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| SecretKey::parse(text.trim()).ok())
+        .ok_or_else(|| CoreError::BadSecretKeyFile(path.display().to_string()))
 }
 
 fn hash_secret_key(secret_key: &SecretKey) -> Zeroizing<[u8; 32]> {

@@ -39,7 +39,7 @@ impl Session {
     /// [`CoreError::Integrity`] if any vault fails verification.
     pub fn list_vaults(&mut self) -> Result<Vec<(VaultId, String)>, CoreError> {
         let (store, cache, me) = self.parts();
-        store.tx(|tx| {
+        store.read(|tx| {
             let mut vaults = Vec::new();
             for vault in all_vaults(tx, &me, cache)? {
                 if !vault.meta.deleted {
@@ -63,7 +63,7 @@ impl Session {
     /// [`CoreError::Integrity`] if verification fails.
     pub fn get_vault(&mut self, id: VaultId) -> Result<StoredVault, CoreError> {
         let (store, cache, me) = self.parts();
-        store.tx(|tx| {
+        store.read(|tx| {
             let vault = load_live_vault(tx, &me, cache, id)?;
             Ok(StoredVault {
                 revision: meta_revision(&vault)?,
@@ -173,7 +173,7 @@ impl Session {
     /// does not decrypt; [`CoreError::Busy`]; [`CoreError::Io`].
     pub(crate) fn present(&mut self) -> Result<Present, CoreError> {
         let (store, cache, me) = self.parts();
-        store.tx(|tx| {
+        store.read(|tx| {
             let vaults = all_vaults(tx, &me, cache)?;
             let mut titles = Vec::new();
             let mut totals = Totals::default();

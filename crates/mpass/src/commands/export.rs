@@ -11,7 +11,7 @@ use maurus_core::{
 use rustix::fs::{Access, access};
 
 use super::item::find;
-use super::{again, exists, name_entry, tell, tell_or_warn, unlock};
+use super::{To, again, exists, name_entry, tell, tell_or_warn, unlock};
 use crate::cli::ExportArgs;
 use crate::error::CliError;
 use crate::prompt::{prompt_line, prompt_new_password, uninterrupted};
@@ -31,7 +31,7 @@ pub fn run(args: &ExportArgs) -> Result<(), CliError> {
 
 fn encrypted(path: &Path) -> Result<(), CliError> {
     check_target(path)?;
-    let mut session = unlock()?;
+    let mut session = unlock(To::Read)?;
     let file = seal(&mut session).map_err(nothing_written)?;
     write_new(path, &file)?;
     tell_or_warn(&[
@@ -89,7 +89,7 @@ fn too_much(session: &mut Session, obstacle: &ExportObstacle) -> Result<CliError
 
 fn plaintext(path: &Path) -> Result<(), CliError> {
     check_target(path)?;
-    let mut session = unlock()?;
+    let mut session = unlock(To::Read)?;
     let mut read = || {
         confirm_phrase()?;
         Ok(export_plaintext(&mut session)?)

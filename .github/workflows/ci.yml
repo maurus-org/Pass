@@ -35,6 +35,21 @@ jobs:
             tee "$RUNNER_TEMP/memlock.txt"
           # A renamed test would otherwise pass by not running.
           grep -q '2 passed' "$RUNNER_TEMP/memlock.txt"
+      # Only root can mount a disk, and make a directory of another user.
+      - name: Tests with a full disk, a read-only one and other users
+        shell: bash
+        run: |
+          bin=$(cargo test --locked -p mpass --test e2e --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "e2e") | .executable')
+          sudo env MPASS_TEST_MUST_RUN=1 "$bin" --exact \
+            e2e_directory_of_another_user \
+            e2e_full_disk_of_the_vault \
+            e2e_init_on_a_full_disk \
+            e2e_read_only_directory \
+            e2e_read_only_disk |
+            tee "$RUNNER_TEMP/disks.txt"
+          # A renamed test would otherwise pass by not running.
+          grep -q '5 passed' "$RUNNER_TEMP/disks.txt"
       - run: cargo build --release --locked -p mpass
 
   # The tests that need a clipboard, once with X11 and once with Wayland.

@@ -7,7 +7,7 @@ use maurus_core::{
     MAX_ITEM_FIELDS, MAX_ITEM_URLS, Session, StoredItem, VaultId, Zeroizing, generate_password,
 };
 
-use super::{again, confirm, not_empty, tell, totp, unlock, vault, while_busy};
+use super::{To, again, confirm, failed_write, not_empty, retrying, tell, totp, unlock, vault};
 use crate::cli::AddCommand;
 use crate::error::CliError;
 use crate::prompt::{prompt_choice, prompt_line, prompt_notes, prompt_secret};
@@ -25,7 +25,7 @@ pub fn add(command: AddCommand) -> Result<(), CliError> {
     if let Some(vault) = vault {
         vault::check_query(vault)?;
     }
-    let mut session = unlock()?;
+    let mut session = unlock(To::Change)?;
     // Before the user types anything else.
     let (vault_id, vault_name) = match vault {
         Some(name) => vault::resolve(&mut session, name)?,
@@ -110,7 +110,7 @@ pub fn list(query: Option<&str>, vault: Option<&str>) -> Result<(), CliError> {
     if let Some(vault) = vault {
         vault::check_query(vault)?;
     }
-    let mut session = unlock()?;
+    let mut session = unlock(To::Read)?;
     let vault = match vault {
         Some(name) => Some(vault::resolve(&mut session, name)?),
         None => None,
@@ -168,7 +168,7 @@ pub fn list(query: Option<&str>, vault: Option<&str>) -> Result<(), CliError> {
 
 pub fn show(query: &str, reveal: bool) -> Result<(), CliError> {
     not_empty(query, NO_ITEM_NAME)?;
-    let mut session = unlock()?;
+    let mut session = unlock(To::Read)?;
     let Found { id, stored, label } = find(&mut session, query)?;
     // Every field is named here, so that a new one cannot be forgotten.
     let ItemV1 {
@@ -288,7 +288,7 @@ pub fn get(query: &str, field: Option<&str>, copy: bool) -> Result<(), CliError>
                 .to_owned(),
         ));
     }
-    let mut session = unlock()?;
+    let mut session = unlock(To::Read)?;
     let Found { stored, label, .. } = find(&mut session, query)?;
     // Its keys are not needed any more.
     drop(session);
@@ -422,7 +422,7 @@ fn pick<'a>(item: &'a ItemV1, name: &str, label: &Label) -> Result<Part<'a>, Cli
 /// removes it, so that no stray key loses anything.
 pub fn edit(query: &str) -> Result<(), CliError> {
     not_empty(query, NO_ITEM_NAME)?;
-    let mut session = unlock()?;
+    let mut session = unlock(To::Change)?;
     let Found { id, stored, label } = find(&mut session, query)?;
     let StoredItem {
         mut item,
@@ -482,7 +482,7 @@ pub fn edit(query: &str) -> Result<(), CliError> {
 
 pub fn rm(query: &str) -> Result<(), CliError> {
     not_empty(query, NO_ITEM_NAME)?;
-    let mut session = unlock()?;
+    let mut session = unlock(To::Change)?;
     let Found { id, stored, label } = find(&mut session, query)?;
     if !confirm(&join(&[&"Delete ", &label.line(), &"? [y/N] "]), false)? {
         return Err(CliError::Cancelled);
@@ -498,18 +498,16 @@ pub fn rm(query: &str) -> Result<(), CliError> {
             CoreError::NotFound => {
                 CliError::NoMatch("the item was already deleted by another mpass".to_owned())
             }
-            error => error.into(),
+            error => failed_write(error, "nothing was deleted"),
         })?;
     say(&[&"Deleted ", &label.line()]);
     Ok(())
 }
 
-/// Saves what the user has typed, as [`while_busy`].
+/// Saves what the user has typed, as [`retrying`].
 fn save<T>(mut write: impl FnMut() -> Result<T, CoreError>) -> Result<T, CliError> {
-    while_busy("Nothing is saved yet.", || Ok(write()?)).map_err(|error| match error {
-        CliError::Core(CoreError::Busy) => {
-            CliError::Conflict("the vault is busy; nothing was saved".to_owned())
-        }
+    retrying("Nothing is saved yet.", || Ok(write()?)).map_err(|error| match error {
+        CliError::Core(error) => failed_write(error, "nothing was saved"),
         error => error,
     })
 }

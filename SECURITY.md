@@ -56,7 +56,9 @@ Not protected against:
   the environment or on standard input. Only the helper that `mpass` starts for the
   clipboard gets its value through a pipe.
 - **Errors** never contain a secret. A wrong password and a wrong Secret Key give the
-  same message.
+  same message. Only a `secret-key` file that is missing, or that cannot be a key at all
+  because it is damaged or mistyped, is reported as that, before the password is asked
+  for.
 - **The process** turns off core dumps, and with them access to its memory by other
   programs of the same user, or does not start. It locks its memory against swapping
   only if the system sets no limit on locked memory. With a limit, which is usual,

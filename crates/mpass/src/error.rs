@@ -15,8 +15,8 @@ pub enum CliError {
     NoTty,
     /// There is no clipboard to copy to.
     NoClipboard,
-    /// The data directory holds no vault.
-    NoVault,
+    /// This data directory holds no vault.
+    NoVault(String),
     /// The user stopped the command.
     Cancelled,
     /// Wrong master password or Secret Key. Built only where
@@ -56,7 +56,7 @@ impl CliError {
             Self::Usage(_)
             | Self::Cancelled
             | Self::Harden(_)
-            | Self::NoVault
+            | Self::NoVault(_)
             | Self::WhichVault(..)
             | Self::Io(_) => 1,
             Self::UnlockFailed => 2,
@@ -68,6 +68,9 @@ impl CliError {
             Self::Told(_, error) => error.exit_code(),
             Self::Core(error) => match error {
                 CoreError::Io(_)
+                | CoreError::DiskFull
+                | CoreError::ReadOnly
+                | CoreError::OutcomeUnknown(_)
                 | CoreError::InvalidInput(_)
                 | CoreError::OutOfMemory
                 | CoreError::UnsupportedVersion
@@ -78,7 +81,7 @@ impl CliError {
                 CoreError::Integrity(_) | CoreError::Crypto => 4,
                 CoreError::NotFound | CoreError::Ambiguous(_) => 5,
                 CoreError::Busy | CoreError::Changed => 6,
-                CoreError::IncompleteInit(_) => 7,
+                CoreError::IncompleteInit(_) | CoreError::BadSecretKeyFile(_) => 7,
             },
         }
     }
@@ -110,7 +113,7 @@ impl fmt::Display for CliError {
             Self::NoClipboard => {
                 f.write_str("No clipboard available; use `mpass show ITEM --reveal`")
             }
-            Self::NoVault => f.write_str("No vault here yet. Run `mpass init`."),
+            Self::NoVault(dir) => write!(f, "No vault in {dir} yet. Run `mpass init`."),
             Self::Cancelled => f.write_str("cancelled"),
             Self::UnlockFailed => {
                 f.write_str("Could not unlock: wrong master password or Secret Key")
@@ -154,9 +157,13 @@ mod tests {
             (CliError::Usage("x".into()), 1),
             (CliError::Cancelled, 1),
             (CliError::Harden("x"), 1),
-            (CliError::NoVault, 1),
+            (CliError::NoVault("x".into()), 1),
             (CliError::Io("x".into()), 1),
             (core(CoreError::Io("x".into())), 1),
+            (core(CoreError::DiskFull), 1),
+            (core(CoreError::ReadOnly), 1),
+            (core(CoreError::OutcomeUnknown("x".into())), 1),
+            (core(CoreError::BadSecretKeyFile("x".into())), 7),
             (core(CoreError::InvalidInput("x")), 1),
             (core(CoreError::OutOfMemory), 1),
             (core(CoreError::Locked), 1),

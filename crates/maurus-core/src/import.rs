@@ -183,9 +183,10 @@ impl Session {
     /// # Errors
     /// [`CoreError::Changed`] if any vault was changed, added or deleted since
     /// the plan was made, by an import too; [`CoreError::Integrity`] if any fails
-    /// verification; [`CoreError::Busy`]. Nothing was imported then.
-    /// [`CoreError::Io`] if the disk failed: if that was during the commit, it is
-    /// not known whether everything was imported or nothing.
+    /// verification; [`CoreError::Busy`]; [`CoreError::DiskFull`];
+    /// [`CoreError::ReadOnly`]; [`CoreError::Io`]. Nothing was imported then.
+    /// After [`CoreError::OutcomeUnknown`] it is not known whether everything was
+    /// imported or nothing.
     pub fn import(&mut self, plan: &ImportPlan) -> Result<(), CoreError> {
         self.write_vaults(&plan.state, &plan.vaults)
     }
@@ -774,7 +775,7 @@ mod tests {
         // 64 KiB for each item: the last ones of the second vault do not fit.
         account.session.limit_pages(18 * 16);
         let error = account.session.import(&plan).unwrap_err();
-        assert!(matches!(error, CoreError::Io(_)), "{error:?}");
+        assert_eq!(error, CoreError::DiskFull);
         assert_eq!(account.rows(), before);
         assert_eq!(account.names(), ["Personal"]);
         // The plan still holds.

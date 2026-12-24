@@ -866,33 +866,32 @@ mod tests {
         }
     }
 
-    /// An export reads everything in a single transaction, during which no other
-    /// connection can write. That none can write before each vault is not
-    /// enough: it would be so with a transaction for each vault as well.
+    /// An export reads everything in a single transaction, which sees nothing of
+    /// what another connection writes meanwhile.
     #[test]
     fn export_is_one_state_of_all_vaults() {
         let (_tmp, dir, mut session) = session();
         let expected = filled(&mut session);
         let writer = rusqlite::Connection::open(dir.db_path()).unwrap();
-        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
-        let tries = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counted = tries.clone();
+        let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = writes.clone();
         BEFORE_EACH_VAULT.set(Some(Box::new(move || {
-            let error = writer
+            // Any of it would be noticed.
+            writer
                 .execute("UPDATE items SET revision = revision + 1", [])
-                .expect_err("another connection could write");
-            assert_eq!(
-                error.sqlite_error_code(),
-                Some(rusqlite::ErrorCode::DatabaseBusy)
-            );
+                .unwrap();
             counted.set(counted.get() + 1);
         })));
         TRANSACTIONS.set(0);
         let json = export_plaintext(&mut session).unwrap();
         BEFORE_EACH_VAULT.set(None);
         assert_eq!(TRANSACTIONS.get(), 1);
-        assert_eq!(tries.get(), 2);
+        assert_eq!(writes.get(), 2);
         assert_eq!(*json, *to_json(&expected));
+        assert!(matches!(
+            export_plaintext(&mut session),
+            Err(CoreError::Integrity(_))
+        ));
     }
 
     #[test]

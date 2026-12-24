@@ -10,6 +10,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -336,6 +337,11 @@ fn e2e_init_then_add_list_show() {
     let home = Home::empty();
     let mut term = home.start(&["init"]);
     // Mistakes are explained and asked again.
+    let place = format!(
+        "Your vault will be created in {}\r\n",
+        home.root().display()
+    );
+    term.wait_for(&place);
     term.answer("New master password", "short");
     term.wait_for("too short");
     term.answer("New master password", PASSWORD);
@@ -445,13 +451,57 @@ fn e2e_wrong_password() {
     assert_eq!(code, 2);
     assert_eq!(shown, format!("{ASK_PASSWORD}\r\n{WRONG_PASSWORD}\r\n"));
 
-    // A Secret Key that is wrong or malformed looks the same.
+    // A Secret Key that is wrong looks the same.
     let other = SecretKey::generate().to_display().to_string();
-    for key in [other.as_str(), "nonsense", ""] {
-        fs::write(home.data().secret_key_path(), key).unwrap();
-        let (code, shown) = home.run(&["list"]);
-        assert_eq!(code, 2);
-        assert_eq!(shown, format!("{ASK_PASSWORD}\r\n{WRONG_PASSWORD}\r\n"));
+    fs::write(home.data().secret_key_path(), other).unwrap();
+    let (code, shown) = home.run(&["list"]);
+    assert_eq!(code, 2);
+    assert_eq!(shown, format!("{ASK_PASSWORD}\r\n{WRONG_PASSWORD}\r\n"));
+}
+
+/// That the file cannot hold any Secret Key says nothing about the right one, and
+/// nobody has to doubt the password.
+#[test]
+fn e2e_malformed_secret_key_file() {
+    let home = with_mail();
+    let path = home.data().secret_key_path();
+    let key = stored_key(&home);
+    // One character that is wrong, one that is missing, and so on.
+    let swapped = if key.ends_with('7') { "8" } else { "7" };
+    let mistyped = format!("{}{swapped}", &key[..key.len() - 1]);
+    for text in [&*mistyped, &key[1..], &key[..20], "nonsense-SECRET", ""] {
+        fs::write(&path, text).unwrap();
+        for command in ["list", "init"] {
+            // Before asking for a password.
+            let output = home.plain(&[command]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(7), "{stderr}");
+            for part in [path.to_str().unwrap(), "damaged or mistyped", "wrote down"] {
+                assert!(stderr.contains(part), "{stderr}");
+            }
+            assert!(text.is_empty() || !stderr.contains(text), "{stderr}");
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+    fs::write(&path, key.to_lowercase()).unwrap();
+    assert!(home.ok(&["list"]).contains("Mail"));
+}
+
+/// As with `sudo mpass`. Tests that do not run as root cannot make such a
+/// directory; `datadir` tests the rule.
+#[test]
+fn e2e_directory_of_another_user() {
+    if !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let home = with_mail();
+    std::os::unix::fs::chown(home.root(), Some(65534), Some(65534)).unwrap();
+    for command in [&["list"][..], &["init"], &["add", "note"]] {
+        let output = home.plain(command);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.ends_with(": run mpass as its owner\n"), "{stderr}");
+        assert!(!stderr.contains("chown"), "{stderr}");
     }
 }
 
@@ -617,7 +667,12 @@ fn e2e_usage_error_exits_1() {
 #[test]
 fn e2e_no_vault_says_run_init() {
     let home = Home::empty();
-    let message = "mpass: No vault here yet. Run `mpass init`.\n";
+    // It is named, for whoever has set the wrong one.
+    let root = home.root();
+    let message = format!(
+        "mpass: No vault in {} yet. Run `mpass init`.\n",
+        root.display()
+    );
     for existing in [false, true] {
         if existing {
             let mut dir = home.data();
@@ -1366,6 +1421,330 @@ fn e2e_closed_pipe_is_quiet() {
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(output.stderr, b"");
+}
+
+/// A small disk of its own, as root can make one.
+struct Disk {
+    /// The data directory is `data` in it.
+    home: Home,
+}
+
+impl Disk {
+    /// With a copy of the vault of `home`. `None` if this test may not mount.
+    #[expect(clippy::disallowed_methods, reason = "writes past the test harness")]
+    fn with(home: &Home) -> Option<Self> {
+        let disk = Home::empty();
+        let mounted = Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "size=1m,mode=700", "tmpfs"])
+            .arg(disk.tmp.path())
+            .output();
+        if !mounted.is_ok_and(|output| output.status.success()) {
+            assert!(
+                std::env::var_os("MPASS_TEST_MUST_RUN").is_none(),
+                "cannot mount"
+            );
+            let _ = writeln!(std::io::stderr(), "NOT RUN: may not mount a disk");
+            return None;
+        }
+        let disk = Self { home: disk };
+        if home.root().exists() {
+            copy_vault(home, &disk.home);
+        }
+        Some(disk)
+    }
+
+    fn fill(&self) {
+        let mut file = fs::File::create(self.filler()).unwrap();
+        while file.write_all(&[0; 4096]).is_ok() {}
+    }
+
+    fn make_room(&self) {
+        fs::remove_file(self.filler()).unwrap();
+    }
+
+    fn filler(&self) -> PathBuf {
+        self.home.tmp.path().join("filler")
+    }
+
+    fn make_read_only(&self) {
+        let done = Command::new("mount")
+            .args(["-o", "remount,ro"])
+            .arg(self.home.tmp.path())
+            .status();
+        assert!(done.unwrap().success());
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        // Even if a program that failed is still using it.
+        let _ = Command::new("umount")
+            .arg("-l")
+            .arg(self.home.tmp.path())
+            .status();
+    }
+}
+
+/// `to` must be empty.
+fn copy_vault(from: &Home, to: &Home) {
+    let mut dir = to.data();
+    dir.create_secure().unwrap();
+    for name in ["vault.db", "secret-key"] {
+        fs::copy(from.root().join(name), dir.root.join(name)).unwrap();
+    }
+}
+
+/// Everything that only reads, by the commands that `run` starts. `out` is a
+/// file on another disk that is not there yet.
+fn check_reading(run: impl Fn(&[&str]) -> Command, out: &str) {
+    let session = |args: &[&str], answers: &[(&str, &str)], expected: &str| {
+        let mut term = Term::start(run(args));
+        term.answer(ASK_PASSWORD, PASSWORD);
+        term.answers(answers);
+        let (code, shown) = term.finish();
+        assert_eq!(code, 0, "{args:?}: {shown}");
+        assert!(shown.contains(expected), "{args:?}: {shown}");
+    };
+    session(&["list"], &[], "https://mail.example");
+    session(&["show", "Mail", "--reveal"], &[], "pw-SECRET");
+    session(&["totp", "Mail"], &[], "valid for another");
+    session(&["vault", "list"], &[], "Work");
+    session(&["emergency-kit"], &[], "Your Secret Key:");
+    let passphrase = "a passphrase of the export";
+    session(
+        &["export", "--encrypted", out],
+        &[
+            ("Export passphrase", passphrase),
+            ("Type it again: ", passphrase),
+        ],
+        "Wrote ",
+    );
+    decrypt_export(&fs::read(out).unwrap(), &SecretString::from(passphrase)).unwrap();
+    // The value was found, but there is no clipboard.
+    let mut command = run(&["get", "Mail", "--copy"]);
+    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+    let mut term = Term::start(command);
+    term.answer(ASK_PASSWORD, PASSWORD);
+    assert_eq!(term.finish().0, 3);
+}
+
+/// Everything that changes something, where nothing can be changed. It says so
+/// before any question.
+fn check_refusal_to_write(run: impl Fn(&[&str]) -> Command, export: &str) {
+    for args in [
+        &["add", "login"][..],
+        &["add", "note"],
+        &["edit", "Mail"],
+        &["rm", "Mail"],
+        &["passwd"],
+        &["vault", "create", "New"],
+        &["vault", "rename", "Work", "New"],
+        &["vault", "delete", "Work"],
+        &["import", export],
+    ] {
+        let (code, shown) = Term::start(run(args)).finish();
+        assert_eq!(code, 1, "{args:?}: {shown}");
+        let expected = "mpass: the data directory can't be written: it, or its disk, is \
+                        read-only; nothing was changed\r\n";
+        assert_eq!(shown, expected, "{args:?}");
+    }
+}
+
+fn with_mail_and_work() -> Home {
+    Home::with(|session| {
+        add(session, &mail());
+        session.create_vault("Work").unwrap();
+    })
+}
+
+#[test]
+fn e2e_read_only_disk() {
+    let home = with_mail_and_work();
+    let export = export_of(&home, "export", |_| {});
+    let Some(disk) = Disk::with(&home) else {
+        return;
+    };
+    disk.make_read_only();
+    let out = home.tmp.path().join("out");
+    let run = |args: &[&str]| disk.home.command(MPASS, args);
+    check_reading(run, out.to_str().unwrap());
+    check_refusal_to_write(run, &export);
+
+    // Without a vault, nobody has to think of a password first.
+    let empty = Home::empty();
+    let disk = Disk::with(&empty).unwrap();
+    disk.make_read_only();
+    let (code, shown) = disk.home.start(&["init"]).finish();
+    assert_eq!(code, 1, "{shown}");
+    assert!(shown.ends_with("no vault was created\r\n"), "{shown}");
+    assert!(!shown.contains("password"), "{shown}");
+}
+
+/// The same for a directory that may not be written, on a disk that can be. For
+/// root there is no such directory, so this is run as another user.
+#[test]
+fn e2e_read_only_directory() {
+    const OTHER: u32 = 65534;
+    let home = with_mail_and_work();
+    let export = export_of(&home, "export", |_| {});
+    let root = home.root();
+    let is_root = rustix::process::geteuid().is_root();
+    let program = home.tmp.path().join("mpass");
+    let outside = home.tmp.path().join("outside");
+    fs::copy(MPASS, &program).unwrap();
+    fs::create_dir(&outside).unwrap();
+    if is_root {
+        let all = [
+            &root,
+            &root.join("vault.db"),
+            &root.join("secret-key"),
+            &outside,
+            &PathBuf::from(&export),
+        ];
+        for path in all {
+            std::os::unix::fs::chown(path, Some(OTHER), Some(OTHER)).unwrap();
+        }
+        fs::set_permissions(home.tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let mut command = home.command(&program, args);
+        if is_root {
+            command.uid(OTHER).gid(OTHER);
+        }
+        command
+    };
+    if is_root {
+        // Some containers have no other user.
+        let started = run(&["--version"]).output();
+        if let Err(error) = started {
+            assert!(std::env::var_os("MPASS_TEST_MUST_RUN").is_none(), "{error}");
+            return;
+        }
+    }
+    let before = fs::read(root.join("vault.db")).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+    check_reading(run, outside.join("out").to_str().unwrap());
+    check_refusal_to_write(run, &export);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    assert_eq!(fs::read(root.join("vault.db")).unwrap(), before);
+
+    // Changes that are only in the log cannot be left out.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let wal = root.join("vault.db-wal");
+    fs::write(&wal, "x").unwrap();
+    fs::set_permissions(&wal, fs::Permissions::from_mode(0o600)).unwrap();
+    if is_root {
+        std::os::unix::fs::chown(&wal, Some(OTHER), Some(OTHER)).unwrap();
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+    let (code, shown) = Term::start(run(&["list"])).finish();
+    assert_eq!(code, 1, "{shown}");
+    assert!(shown.contains("copy the whole directory"), "{shown}");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn e2e_full_disk_of_the_vault() {
+    let home = with_mail_and_work();
+    let export = export_of(&home, "export", |session| add(session, &note("New")));
+    let Some(disk) = Disk::with(&home) else {
+        return;
+    };
+    disk.fill();
+    let out = home.tmp.path().join("out");
+    let run = |args: &[&str]| disk.home.command(MPASS, args);
+    check_reading(run, out.to_str().unwrap());
+
+    const FULL: &str = "The disk is full: make some room on it first. ";
+    let refused = |args: &[&str], answers: &[(&str, &str)], expected: &str| {
+        let mut term = Term::start(run(args));
+        term.answer(ASK_PASSWORD, PASSWORD);
+        term.answers(answers);
+        let (code, shown) = term.finish();
+        assert_eq!(code, 1, "{args:?}: {shown}");
+        let expected = format!("mpass: {expected}\r\n");
+        assert!(shown.ends_with(&expected), "{args:?}: {shown}");
+    };
+    refused(
+        &["vault", "create", "New"],
+        &[],
+        "the disk is full; no vault was created",
+    );
+    refused(
+        &["vault", "rename", "Work", "New"],
+        &[],
+        "the disk is full; nothing was renamed",
+    );
+    refused(
+        &["vault", "delete", "Work"],
+        &[("[y/N]", "y")],
+        "the disk is full; nothing was deleted",
+    );
+    refused(
+        &["rm", "Mail"],
+        &[("[y/N]", "y")],
+        "the disk is full; nothing was deleted",
+    );
+    let new = "another good password";
+    refused(
+        &["passwd"],
+        &[("New master", new), ("Type it again: ", new)],
+        "This command changed nothing. Your old password is still valid. Reason: the disk is \
+         full",
+    );
+    let note = [
+        ("Title: ", "Typed"),
+        (ASK_NOTES, "long text\n\x04"),
+        ("Add a custom field?", ""),
+    ];
+    let declined = [&note[..], &[("Try again? [Y/n]", "n")]].concat();
+    refused(
+        &["add", "note"],
+        &declined,
+        "the disk is full; nothing was saved",
+    );
+    refused(
+        &["import", &export],
+        &[
+            (ASK_IMPORT_PASSPHRASE, PASSPHRASE),
+            (ASK_IMPORT, "y"),
+            ("Try again? [Y/n]", "n"),
+        ],
+        "Nothing was imported. Reason: the disk is full",
+    );
+
+    // Nothing that was typed is lost.
+    let mut term = Term::start(run(&["add", "note"]));
+    term.answer(ASK_PASSWORD, PASSWORD);
+    term.answers(&note);
+    term.wait_for(&format!("{FULL}Nothing is saved yet.\r\n"));
+    term.answer("Try again? [Y/n]", "y");
+    term.wait_for("Try again? [Y/n]");
+    disk.make_room();
+    term.type_in(b"\n");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    assert_eq!(*disk.home.item("Typed").notes, "long text");
+    // And nothing that failed was done after all.
+    assert_item(&disk.home, "Mail", &mail());
+    assert_eq!(vault_names(&disk.home), ["Personal", "Work"]);
+}
+
+#[test]
+fn e2e_init_on_a_full_disk() {
+    let empty = Home::empty();
+    let Some(disk) = Disk::with(&empty) else {
+        return;
+    };
+    disk.fill();
+    let mut term = disk.home.start(&["init"]);
+    term.answer("New master password", PASSWORD);
+    term.answer("Type it again: ", PASSWORD);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 1, "{shown}");
+    let expected = "mpass: the disk is full; no vault was created\r\n";
+    assert!(shown.ends_with(expected), "{shown}");
+    assert_eq!(fs::read_dir(disk.home.root()).unwrap().count(), 0);
 }
 
 /// Output that is really lost is an error; a change that was made is not.
@@ -2533,21 +2912,21 @@ fn e2e_failed_export_says_nothing_was_written() {
         } else {
             ASK_PHRASE
         });
-        // Holds the write lock until the program has given up.
-        store
-            .tx(|_| {
-                if option == "--encrypted" {
-                    term.type_in(format!("{PASSPHRASE}\n").as_bytes());
-                    term.answer(AGAIN, PASSPHRASE);
-                } else {
-                    term.type_in(format!("{PHRASE}\n").as_bytes());
-                }
-                term.wait_for(&format!("{NOTHING}vault is busy, try again\r\n"));
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(term.finish().0, 6);
+        // Damaged while the question is there.
+        let good = store.read(|tx| tx.list_vaults()).unwrap().remove(0);
+        store.tx(|tx| tx.delete_vault(good.id)).unwrap();
+        if option == "--encrypted" {
+            term.type_in(format!("{PASSPHRASE}\n").as_bytes());
+            term.answer(AGAIN, PASSPHRASE);
+        } else {
+            term.type_in(format!("{PHRASE}\n").as_bytes());
+        }
+        let (code, shown) = term.finish();
+        assert_eq!(code, 4, "{shown}");
+        let expected = format!("{NOTHING}Vault integrity check failed: ");
+        assert!(shown.contains(&expected), "{shown}");
         assert!(!path.exists());
+        store.tx(|tx| tx.put_vault(&good)).unwrap();
     }
 }
 
@@ -3571,23 +3950,16 @@ fn e2e_import_retries_when_busy() {
     let home = with_mail();
     let file = export_of(&home, "file", |session| add(session, &note("theirs")));
     let mut store = Store::open(&home.data().db_path()).unwrap();
-    // Before the question, and after it. Nothing has to be typed again.
+    // Up to the question it only reads, for which nobody has to wait.
     let mut term = home.start(&["import", &file]);
-    term.answer(ASK_PASSWORD, PASSWORD);
-    term.wait_for(ASK_IMPORT_PASSPHRASE);
     store
         .tx(|_| {
-            term.type_in(format!("{PASSPHRASE}\n").as_bytes());
+            term.answers(&[
+                (ASK_PASSWORD, PASSWORD),
+                (ASK_IMPORT_PASSPHRASE, PASSPHRASE),
+                (ASK_IMPORT, "y"),
+            ]);
             term.wait_for("another program is using it. Nothing is imported yet.\r\n");
-            term.wait_for("Try again? [Y/n]");
-            Ok(())
-        })
-        .unwrap();
-    term.type_in(b"y\n");
-    term.wait_for(ASK_IMPORT);
-    store
-        .tx(|_| {
-            term.type_in(b"y\n");
             term.answer("Try again? [Y/n]", "");
             term.wait_for("Try again? [Y/n]");
             Ok(())

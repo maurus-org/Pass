@@ -101,7 +101,9 @@ stays in the history of your shell.
 Notes end with Ctrl-D on an empty line. If you paste text with Windows line ends
 (CR LF), an empty line appears after every line: convert it first.
 
-Even commands that only read need a little free space on the disk for now.
+If the disk is full, reading still works, and saving offers to try again once you have
+made room. Reading also works from a disk or directory that cannot be written, such as
+a mounted backup.
 
 ## The Secret Key
 

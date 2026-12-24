@@ -21,11 +21,13 @@
 //! [`CoreError::UnsupportedVersion`]. Writes verify first, then store the
 //! row, the new signed log entry and the new head in one transaction. An `Err`
 //! means the change was not made; once it is committed, the result is `Ok`. The
-//! one exception is a disk failure during the commit itself
-//! ([`CoreError::Io`]), which leaves the outcome unknown.
+//! one exception is a disk failure during the commit itself, which leaves the
+//! outcome unknown ([`CoreError::OutcomeUnknown`]). Reads write nothing, unless
+//! the log has grown past the stored head: then the new head is stored, and if
+//! that fails, so does the read.
 //!
 //! [`CoreError::Integrity`]: crate::CoreError::Integrity
-//! [`CoreError::Io`]: crate::CoreError::Io
+//! [`CoreError::OutcomeUnknown`]: crate::CoreError::OutcomeUnknown
 //! [`CoreError::UnsupportedVersion`]: crate::CoreError::UnsupportedVersion
 //!
 //! The local account is the only member in Phase 1. Places that assume this

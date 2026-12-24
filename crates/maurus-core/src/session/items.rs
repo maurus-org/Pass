@@ -172,7 +172,7 @@ impl Session {
     /// a newer version of this program wrote it.
     pub fn get_item(&mut self, id: ItemId) -> Result<StoredItem, CoreError> {
         let (store, cache, me) = self.parts();
-        store.tx(|tx| {
+        store.read(|tx| {
             let (verified, row) = load_live_item(tx, &me, cache, id)?;
             Ok(StoredItem {
                 item: open_item(cache, &verified, &row)?,
@@ -197,7 +197,7 @@ impl Session {
     ) -> Result<Vec<ItemSummary>, CoreError> {
         let query = query.map(str::to_lowercase);
         let (store, cache, me) = self.parts();
-        store.tx(|tx| {
+        store.read(|tx| {
             require_vault_rows(tx)?;
             let vaults = match vault {
                 Some(id) => vec![load_live_vault(tx, &me, cache, id)?],
@@ -237,7 +237,7 @@ impl Session {
     /// does not decrypt; [`CoreError::Busy`]; [`CoreError::Io`].
     pub(crate) fn live_vaults(&mut self) -> Result<LiveVaults, CoreError> {
         let (store, cache, me) = self.parts();
-        store.tx(|tx| {
+        store.read(|tx| {
             let mut vaults = all_vaults(tx, &me, cache)?;
             vaults.retain(|vault| !vault.meta.deleted);
             vaults.sort_by(|a, b| {

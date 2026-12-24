@@ -2,7 +2,7 @@
 
 use maurus_core::{CoreError, Session, VaultId, check_vault_name};
 
-use super::{confirm, not_empty, unlock};
+use super::{To, confirm, failed_write, not_empty, unlock};
 use crate::cli::VaultCommand;
 use crate::error::CliError;
 use crate::render::{
@@ -26,7 +26,10 @@ pub fn run(command: VaultCommand) -> Result<(), CliError> {
         VaultCommand::Delete { vault } => check_query(vault)?,
         VaultCommand::List => {}
     }
-    let mut session = unlock()?;
+    let mut session = unlock(match command {
+        VaultCommand::List => To::Read,
+        _ => To::Change,
+    })?;
     match command {
         VaultCommand::List => {
             let vaults = session.list_vaults()?;
@@ -43,12 +46,16 @@ pub fn run(command: VaultCommand) -> Result<(), CliError> {
             }
         }
         VaultCommand::Create { name } => {
-            let id = session.create_vault(&name)?;
+            let id = session
+                .create_vault(&name)
+                .map_err(|error| failed_write(error, "no vault was created"))?;
             say(&[&"Created vault ", &Label::vault(id, &name).line()]);
         }
         VaultCommand::Rename { vault, name } => {
             let (id, old) = resolve(&mut session, &vault)?;
-            session.rename_vault(id, &name)?;
+            session
+                .rename_vault(id, &name)
+                .map_err(|error| failed_write(error, "nothing was renamed"))?;
             let (old, new) = (Label::vault(id, &old), Label::vault(id, &name));
             say(&[&"Renamed vault ", &old.line(), &" to ", &new.short_name()]);
         }
@@ -88,7 +95,7 @@ pub fn run(command: VaultCommand) -> Result<(), CliError> {
                         label.text(),
                         short_id(&id).text()
                     )),
-                    error => error.into(),
+                    error => failed_write(error, "nothing was deleted"),
                 })?;
             say(&[&"Deleted vault ", &label]);
         }

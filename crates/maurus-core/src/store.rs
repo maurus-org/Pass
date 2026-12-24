@@ -4,22 +4,30 @@
 //! The store does no cryptography and verifies no signature. Everything read
 //! from it is untrusted until the caller has checked it.
 //!
-//! All access goes through [`Store::tx`], which takes the write lock when it
-//! begins. So what one transaction reads cannot change before it commits, and
-//! two processes cannot both append the same log entry.
+//! Changes go through [`Store::tx`], which takes the write lock when it begins.
+//! So what one transaction reads cannot change before it commits, and two
+//! processes cannot both append the same log entry. [`Store::read`] sees one
+//! state of the database, whatever others write meanwhile, and takes no lock
+//! that would keep them from it.
+//!
+//! Reading works without free space, and in a directory that cannot be written;
+//! see [`Store::open`]. What is checked stays the same.
 
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use maurus_crypto::KdfParams;
 use rusqlite::config::DbConfig;
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension, Params, Row, Transaction,
-    TransactionBehavior, params,
+    Connection, ErrorCode, MAIN_DB, OpenFlags, OptionalExtension, Params, Row, Transaction,
+    TransactionBehavior, ffi, params,
 };
+use rustix::fs::{Access, access};
+use rustix::io::Errno;
 
 use crate::datadir::check_private_file;
 use crate::{AccountId, CoreError, Id, ItemId, Level, VaultId};
@@ -130,6 +138,43 @@ pub struct HeadRow {
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
+    /// Of a database opened as [`Mode::Unchanging`]: the file, and what it was
+    /// like before.
+    unchanging: Option<(PathBuf, Stamp)>,
+}
+
+/// How a database is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Together with other programs. They share an index of the write-ahead log,
+    /// in the file `-shm`, which takes 32 KiB on the disk.
+    Shared,
+    /// Alone: the index is in memory, and any other program finds the database
+    /// busy. For a full disk.
+    Alone,
+    /// As a file that nobody changes, without a lock, a write-ahead log or any
+    /// file next to it. For a directory in which none can be made.
+    Unchanging,
+}
+
+/// Which file it is, and when and how it was last changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    file: (u64, u64),
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            file: (meta.dev(), meta.ino()),
+            len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
 }
 
 impl Store {
@@ -163,13 +208,17 @@ impl Store {
         // Closed before SQLite opens the file: closing a descriptor later
         // would drop SQLite's locks.
         let created = make_private(file, path).and_then(|()| {
-            let mut conn = connect(path, OpenFlags::SQLITE_OPEN_CREATE)?;
+            let mut conn = connect(path, Mode::Shared, OpenFlags::SQLITE_OPEN_CREATE)?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db_error)?;
             tx.execute_batch(MIGRATION).map_err(db_error)?;
             tx.commit().map_err(db_error)?;
-            Store::finish(conn, path)
+            write_ahead(&conn, path)?;
+            Ok(Store {
+                conn,
+                unchanging: None,
+            })
         });
         if created.is_err() {
             // Best effort; the first error is the one to report.
@@ -192,6 +241,12 @@ impl Store {
     /// Check the data directory first ([`crate::DataDir::check_permissions`])
     /// and pass the path it gives: this does not look at the directories.
     ///
+    /// On a full disk the database is opened for this program alone, which needs
+    /// no space. If the directory cannot be written and there is no write-ahead
+    /// log, so that `path` alone holds everything, it is opened as a file that
+    /// nobody changes ([`Store::is_writable`]). The same checks are made in each
+    /// case.
+    ///
     /// # Errors
     /// [`CoreError::NotFound`] if there is no file, [`CoreError::Integrity`]
     /// if it is corrupt or not a Maurus Pass database;
@@ -205,6 +260,7 @@ impl Store {
             _ => io_error(&error, path),
         })?;
         check_private_file(path, &meta, rustix::process::geteuid().as_raw())?;
+        let stamp = Stamp::of(&meta);
         // The database is always in WAL mode once it is complete, so a journal
         // is left from a failed creation or was planted. SQLite would replay
         // it into the file before any check.
@@ -216,7 +272,65 @@ impl Store {
                 )));
             }
         }
-        let conn = connect(path, OpenFlags::empty())?;
+        let read_only = cannot_write_beside(path);
+        if read_only && !needs_side_files(path)? {
+            return Store::open_unchanging(path, stamp);
+        }
+        let conn = match Store::open_as(path, Mode::Shared) {
+            Err(CoreError::DiskFull) => Store::open_as(path, Mode::Alone)?,
+            // Without them, an older state would pass for the present one.
+            Err(CoreError::Io(_) | CoreError::ReadOnly) if read_only => {
+                return Err(CoreError::Io(format!(
+                    "{}-wal can hold changes that are not in the database yet, and reading them \
+                     takes a data directory that can be written: copy the whole directory to a \
+                     disk where it can be",
+                    path.display()
+                )));
+            }
+            conn => conn?,
+        };
+        Ok(Store {
+            conn,
+            unchanging: None,
+        })
+    }
+
+    /// `stamp` is what the file was like before anything was looked at.
+    fn open_unchanging(path: &Path, stamp: Stamp) -> Result<Store, CoreError> {
+        let opened = Store::open_as(path, Mode::Unchanging);
+        unchanged(path, stamp)?;
+        Ok(Store {
+            conn: opened?,
+            unchanging: Some((path.to_owned(), stamp)),
+        })
+    }
+
+    /// Something to put in the place of a store that is to be closed.
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Store {
+        Store {
+            conn: Connection::open_in_memory().unwrap(),
+            unchanging: None,
+        }
+    }
+
+    /// Opens a closed database as if its directory could not be written.
+    #[cfg(test)]
+    pub(crate) fn open_as_if_read_only(path: &Path) -> Store {
+        assert!(!needs_side_files(path).unwrap());
+        let stamp = Stamp::of(&fs::symlink_metadata(path).unwrap());
+        Store::open_unchanging(path, stamp).unwrap()
+    }
+
+    /// Whether changes can be made, as far as can be told without trying.
+    #[must_use]
+    pub fn is_writable(&self) -> bool {
+        self.unchanging.is_none() && self.conn.is_readonly(MAIN_DB) == Ok(false)
+    }
+
+    /// Opens the database and checks it, as [`Store::open`] describes.
+    fn open_as(path: &Path, mode: Mode) -> Result<Connection, CoreError> {
+        let conn = connect(path, mode, OpenFlags::empty())?;
         // Only reads until the file has passed every check, and closing a
         // rejected file must not fold its WAL into it either.
         let checkpoint_on_close = |on: bool| {
@@ -256,23 +370,11 @@ impl Store {
         if schema_version(&conn)? != SCHEMA_VERSION {
             return Err(CoreError::UnsupportedVersion);
         }
-        checkpoint_on_close(true)?;
-        Store::finish(conn, path)
-    }
-
-    /// Switches to the write-ahead log. SQLite gives its files the mode of the
-    /// database file, so they are private without a `chmod` by path.
-    fn finish(conn: Connection, path: &Path) -> Result<Store, CoreError> {
-        let mode: String = conn
-            .pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
-            .map_err(db_error)?;
-        if mode != "wal" {
-            return Err(CoreError::Io(format!(
-                "cannot use a write-ahead log for {}",
-                path.display()
-            )));
+        if mode != Mode::Unchanging {
+            checkpoint_on_close(true)?;
+            write_ahead(&conn, path)?;
         }
-        Ok(Store { conn })
+        Ok(conn)
     }
 
     /// Runs `f` in one transaction, holding the write lock from the start.
@@ -281,23 +383,51 @@ impl Store {
     ///
     /// # Errors
     /// What `f` returns; [`CoreError::Busy`] if the lock stays taken for five
-    /// seconds; [`CoreError::Io`] if the commit fails;
+    /// seconds; [`CoreError::DiskFull`]; [`CoreError::ReadOnly`];
     /// [`CoreError::Integrity`] if SQLite rolled the transaction back on its
-    /// own and `f` carried on.
+    /// own and `f` carried on. Nothing was changed then. Only after
+    /// [`CoreError::OutcomeUnknown`], from the commit, something may have been.
     pub fn tx<T>(
         &mut self,
+        f: impl FnOnce(&Tx<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        self.run(TransactionBehavior::Immediate, f)
+    }
+
+    /// Runs `f` in one transaction for reading: everything in it is of the same
+    /// state. Others can write meanwhile. `f` may write too, but that fails with
+    /// [`CoreError::Busy`] if another did since `f` began.
+    ///
+    /// # Errors
+    /// As [`Store::tx`]; [`CoreError::Busy`] too if the database was changed
+    /// although its directory could not be written.
+    pub fn read<T>(
+        &mut self,
+        f: impl FnOnce(&Tx<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let result = self.run(TransactionBehavior::Deferred, f);
+        // Also after an error, which can come from having read two states.
+        if let Some((path, stamp)) = &self.unchanging {
+            unchanged(path, *stamp)?;
+        }
+        result
+    }
+
+    fn run<T>(
+        &mut self,
+        behavior: TransactionBehavior,
         f: impl FnOnce(&Tx<'_>) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
         #[cfg(test)]
         TRANSACTIONS.set(TRANSACTIONS.get() + 1);
         let tx = Tx(self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .transaction_with_behavior(behavior)
             .map_err(db_error)?);
         // Dropping the transaction on an early return rolls it back.
         let value = f(&tx)?;
         tx.live()?;
-        tx.0.commit().map_err(db_error)?;
+        tx.0.commit().map_err(commit_error)?;
         Ok(value)
     }
 
@@ -343,7 +473,8 @@ impl Store {
     }
 }
 
-/// The rows of the database, inside a transaction of [`Store::tx`].
+/// The rows of the database, inside a transaction of [`Store::tx`] or
+/// [`Store::read`].
 ///
 /// `get_*` returns `None` for a missing row. `list_*` includes deleted rows.
 /// `put_*` inserts a row or replaces the one with the same key.
@@ -724,8 +855,75 @@ fn to_int(value: u64) -> Result<i64, CoreError> {
     i64::try_from(value).map_err(|_| CoreError::InvalidInput("number out of range"))
 }
 
+/// Whether no file can be made in the directory of `path`.
+fn cannot_write_beside(path: &Path) -> bool {
+    // For the real user, who is also the effective one: mpass is not setuid.
+    path.parent().is_some_and(|dir| {
+        matches!(
+            access(dir, Access::WRITE_OK | Access::EXEC_OK),
+            Err(Errno::ACCESS | Errno::PERM | Errno::ROFS)
+        )
+    })
+}
+
+/// Whether there may be more to the database than the file at `path`: a
+/// write-ahead log with something in it, or an index of one, which means that
+/// another program has it open or was killed.
+fn needs_side_files(path: &Path) -> Result<bool, CoreError> {
+    for (file, may_be_empty) in side_files(path, &["-wal", "-shm"]).zip([true, false]) {
+        match fs::symlink_metadata(&file) {
+            Ok(meta) if may_be_empty && meta.is_file() && meta.len() == 0 => {}
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&error, &file)),
+        }
+    }
+    Ok(false)
+}
+
+/// Fails if the file at `path` is not as it was at `stamp`: what was read since
+/// may be of several states, which would look like damage.
+fn unchanged(path: &Path, stamp: Stamp) -> Result<(), CoreError> {
+    let meta = fs::symlink_metadata(path).map_err(|error| io_error(&error, path))?;
+    if Stamp::of(&meta) == stamp {
+        Ok(())
+    } else {
+        Err(CoreError::Busy)
+    }
+}
+
+/// `path`, which is absolute, as a URI that tells SQLite never to lock it or to
+/// look for files next to it.
+fn unchanging_uri(path: &Path) -> String {
+    let mut uri = String::from("file:");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
+}
+
+/// Switches to the write-ahead log. SQLite gives its files the mode of the
+/// database file, so they are private without a `chmod` by path.
+fn write_ahead(conn: &Connection, path: &Path) -> Result<(), CoreError> {
+    let mode: String = conn
+        .pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
+        .map_err(db_error)?;
+    if mode != "wal" {
+        return Err(CoreError::Io(format!(
+            "cannot use a write-ahead log for {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Opens a connection to an existing file and hardens it. Writes nothing.
-fn connect(path: &Path, extra: OpenFlags) -> Result<Connection, CoreError> {
+fn connect(path: &Path, mode: Mode, extra: OpenFlags) -> Result<Connection, CoreError> {
     // The bundled SQLite is built to read `file:` names as URIs whatever the
     // flags say. An absolute path never starts that way. Resolving the parent
     // also lets NOFOLLOW reject a symlinked database without rejecting a
@@ -741,11 +939,19 @@ fn connect(path: &Path, extra: OpenFlags) -> Result<Connection, CoreError> {
         .map_err(|error| io_error(&error, parent))?
         .join(name);
 
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW
-        | extra;
-    let conn = Connection::open_with_flags(path, flags).map_err(db_error)?;
+    let flags = OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW | extra;
+    let conn = if mode == Mode::Unchanging {
+        let flags = flags | OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+        Connection::open_with_flags(unchanging_uri(&path), flags)
+    } else {
+        Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_WRITE)
+    }
+    .map_err(db_error)?;
+    if mode == Mode::Alone {
+        // First of all: some of the other settings already read the file.
+        conn.pragma_update_and_check(None, "locking_mode", "exclusive", |_| Ok(()))
+            .map_err(db_error)?;
+    }
     harden(&conn)?;
     Ok(conn)
 }
@@ -831,7 +1037,25 @@ fn make_private(file: File, path: &Path) -> Result<(), CoreError> {
 }
 
 pub(crate) fn io_error(error: &std::io::Error, path: &Path) -> CoreError {
-    CoreError::Io(format!("{}: {}", error.kind(), path.display()))
+    match error.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => CoreError::DiskFull,
+        ErrorKind::ReadOnlyFilesystem => CoreError::ReadOnly,
+        kind => CoreError::Io(format!("{kind}: {}", path.display())),
+    }
+}
+
+/// An error of a commit. SQLite writes the mark that makes a transaction count
+/// as the last part of it, so a transaction for which there was no space is not
+/// made. After any other failure of the disk, the mark may be there or not.
+fn commit_error(error: rusqlite::Error) -> CoreError {
+    let no_space = error.sqlite_error_code() == Some(ErrorCode::DiskFull);
+    match db_error(error) {
+        CoreError::DiskFull if !no_space => {
+            CoreError::OutcomeUnknown("there was no space for the index of the log".to_owned())
+        }
+        CoreError::Io(cause) => CoreError::OutcomeUnknown(cause),
+        error => error,
+    }
 }
 
 /// Keeps SQLite's own message out: it can quote stored values.
@@ -847,7 +1071,20 @@ fn db_error(error: rusqlite::Error) -> CoreError {
                 NOT_A_VAULT
             }
             ErrorCode::ConstraintViolation => CoreError::Integrity("database constraint violated"),
-            _ => CoreError::Io(format!("database error {}", failure.extended_code)),
+            ErrorCode::DiskFull => CoreError::DiskFull,
+            ErrorCode::ReadOnly => CoreError::ReadOnly,
+            // The index of the write-ahead log could not be made larger.
+            _ if failure.extended_code.get() == ffi::SQLITE_IOERR_SHMSIZE => CoreError::DiskFull,
+            _ => {
+                let what = match failure.code {
+                    ErrorCode::SystemIoFailure => {
+                        "the disk failed, was removed, or is over its quota"
+                    }
+                    ErrorCode::CannotOpen => "a file of the vault cannot be opened or created",
+                    _ => "the database cannot be used",
+                };
+                CoreError::Io(format!("{what} (SQLite error {})", failure.extended_code))
+            }
         },
         Error::FromSqlConversionFailure(..)
         | Error::IntegralValueOutOfRange(..)
@@ -1386,6 +1623,182 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    fn names(tmp: &tempfile::TempDir) -> Vec<String> {
+        let entries = fs::read_dir(tmp.path()).unwrap();
+        let mut names: Vec<_> = entries
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn unchanging_database_is_read_and_never_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Every character that means something in a URI.
+        let path = tmp.path().join("a?b#c%41&d=e f:\u{e9}");
+        let mut store = Store::create(&path).unwrap();
+        store.tx(|tx| tx.put_vault(&vault(Id([1; 16])))).unwrap();
+        assert!(store.is_writable());
+        store.close().unwrap();
+        let bytes = fs::read(&path).unwrap();
+
+        let mut store = Store::open_as_if_read_only(&path);
+        assert!(!store.is_writable());
+        let found = store.read(|tx| tx.get_vault(Id([1; 16]))).unwrap();
+        assert_eq!(found, Some(vault(Id([1; 16]))));
+        let put = |tx: &Tx<'_>| tx.put_vault(&vault(Id([2; 16])));
+        assert_eq!(store.read(put), Err(CoreError::ReadOnly));
+        assert_eq!(store.tx(put), Err(CoreError::ReadOnly));
+        assert_eq!(names(&tmp).len(), 1, "{:?}", names(&tmp));
+
+        // Not two states of it, should someone change it after all.
+        let mut other = Store::open(&path).unwrap();
+        other.tx(put).unwrap();
+        other.close().unwrap();
+        assert_eq!(store.read(|tx| tx.list_vaults()), Err(CoreError::Busy));
+        assert_eq!(
+            store.read(|_| Err::<(), _>(NOT_A_VAULT)),
+            Err(CoreError::Busy)
+        );
+        drop(store);
+        assert_ne!(fs::read(&path).unwrap(), bytes);
+    }
+
+    /// The same checks as ever.
+    #[test]
+    fn every_mode_refuses_what_is_not_a_vault() {
+        let (_tmp, path) = temp_db();
+        drop(Store::create(&path).unwrap());
+        let good = fs::read(&path).unwrap();
+        let sql = |sql: &str| {
+            write_private(&path, &good);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update_and_check(None, "wal_checkpoint", "truncate", |_| Ok(()))
+                .unwrap();
+            drop(conn);
+            fs::read(&path).unwrap()
+        };
+        for (bytes, expected) in [
+            (vec![0xAB; 4096], NOT_A_VAULT),
+            (good[..good.len() - 4096].to_vec(), NOT_A_VAULT),
+            (sql("CREATE TABLE more (a)"), NOT_A_VAULT),
+            (sql("PRAGMA application_id = 7"), NOT_A_VAULT),
+            (
+                sql("UPDATE meta SET value = x'00000009'"),
+                CoreError::UnsupportedVersion,
+            ),
+        ] {
+            write_private(&path, &bytes);
+            for mode in [Mode::Shared, Mode::Alone, Mode::Unchanging] {
+                let found = Store::open_as(&path, mode).err();
+                assert_eq!(found.as_ref(), Some(&expected), "{mode:?}");
+                assert_eq!(fs::read(&path).unwrap(), bytes, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn database_opened_alone_needs_no_index_file() {
+        let (tmp, path) = temp_db();
+        let mut store = Store::create(&path).unwrap();
+        store.tx(|tx| tx.put_vault(&vault(Id([1; 16])))).unwrap();
+        // Another program that was killed: its changes are only in the log.
+        let (main, wal) = (path.clone(), tmp.path().join("vault.db-wal"));
+        let (main, wal) = (fs::read(main).unwrap(), fs::read(wal).unwrap());
+        assert!(!wal.is_empty());
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("vault.db");
+        write_private(&path, &main);
+        write_private(&tmp.path().join("vault.db-wal"), &wal);
+
+        let mut store = Store {
+            conn: Store::open_as(&path, Mode::Alone).unwrap(),
+            unchanging: None,
+        };
+        assert!(store.is_writable());
+        assert_eq!(store.read(|tx| tx.list_vaults()).unwrap().len(), 1);
+        store.tx(|tx| tx.put_vault(&vault(Id([2; 16])))).unwrap();
+        assert_eq!(names(&tmp), ["vault.db", "vault.db-wal"]);
+        // Nobody else has to do without the index that is missing.
+        assert_eq!(Store::open(&path).err(), Some(CoreError::Busy));
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.read(|tx| tx.list_vaults()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn log_that_is_not_empty_needs_a_directory_to_write_in() {
+        let (tmp, path) = temp_db();
+        assert!(!needs_side_files(&path).unwrap());
+        let wal = tmp.path().join("vault.db-wal");
+        write_private(&wal, b"");
+        assert!(!needs_side_files(&path).unwrap());
+        write_private(&wal, b"x");
+        assert!(needs_side_files(&path).unwrap());
+        fs::remove_file(&wal).unwrap();
+        write_private(&tmp.path().join("vault.db-shm"), b"");
+        assert!(needs_side_files(&path).unwrap());
+    }
+
+    #[test]
+    fn reading_does_not_wait_for_a_writer() {
+        let (_tmp, path) = temp_db();
+        let mut writer = Store::create(&path).unwrap();
+        let mut reader = Store::open(&path).unwrap();
+        reader.conn.busy_timeout(Duration::ZERO).unwrap();
+        let count = |tx: &Tx<'_>| Ok(tx.list_vaults()?.len());
+        let put = |n: u8| move |tx: &Tx<'_>| tx.put_vault(&vault(Id([n; 16])));
+        writer
+            .tx(|tx| {
+                put(1)(tx)?;
+                assert_eq!(reader.read(count), Ok(0));
+                Ok(())
+            })
+            .unwrap();
+        // One state, whatever is written meanwhile, and nothing on top of it.
+        let result = reader.read(|tx| {
+            assert_eq!(count(tx), Ok(1));
+            writer.tx(put(2)).unwrap();
+            assert_eq!(count(tx), Ok(1));
+            put(3)(tx)
+        });
+        assert_eq!(result, Err(CoreError::Busy));
+        assert_eq!(reader.read(count), Ok(2));
+    }
+
+    /// Whether something was saved must not be claimed wrongly.
+    #[test]
+    fn disk_errors_tell_whether_anything_was_changed() {
+        let error =
+            |code| rusqlite::Error::SqliteFailure(ffi::Error::new(code), Some("detail".into()));
+        for (code, during, at_commit_unknown) in [
+            (ffi::SQLITE_FULL, CoreError::DiskFull, false),
+            (ffi::SQLITE_IOERR_SHMSIZE, CoreError::DiskFull, true),
+            (ffi::SQLITE_READONLY, CoreError::ReadOnly, false),
+            (ffi::SQLITE_READONLY_DIRECTORY, CoreError::ReadOnly, false),
+            (ffi::SQLITE_BUSY, CoreError::Busy, false),
+            (
+                ffi::SQLITE_IOERR_FSYNC,
+                CoreError::Io(
+                    "the disk failed, was removed, or is over its quota (SQLite error 1034)"
+                        .to_owned(),
+                ),
+                true,
+            ),
+        ] {
+            assert_eq!(db_error(error(code)), during);
+            let at_commit = commit_error(error(code));
+            if at_commit_unknown {
+                assert!(matches!(at_commit, CoreError::OutcomeUnknown(_)), "{code}");
+            } else {
+                assert_eq!(at_commit, during);
+            }
+            assert!(!format!("{during} {at_commit}").contains("detail"));
+        }
     }
 
     #[test]

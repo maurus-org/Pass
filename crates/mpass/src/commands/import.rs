@@ -17,7 +17,7 @@ use maurus_core::{
 use rustix::fs::OFlags;
 
 use super::export::{io_error, shown};
-use super::{again, confirm, name_entry, tell, tell_or_warn, unlock, while_busy};
+use super::{To, again, confirm, name_entry, retrying, tell, tell_or_warn, unlock};
 use crate::error::CliError;
 use crate::prompt::{prompt_secret, tty_width, uninterrupted};
 use crate::render::{
@@ -31,7 +31,7 @@ const NOT_YET: &str = "Nothing is imported yet.";
 pub fn run(path: &Path) -> Result<(), CliError> {
     // Whatever is wrong with the file itself, before any password.
     let file = read(path)?;
-    let mut session = unlock()?;
+    let mut session = unlock(To::Change)?;
     let plan = open(&mut session, &file).map_err(nothing_imported)?;
     drop(file);
     if plan.vaults().is_empty() {
@@ -111,7 +111,7 @@ fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>, CliError> {
 /// Asks for the passphrase and finds out what the import would do.
 fn open(session: &mut Session, file: &[u8]) -> Result<ImportPlan, CliError> {
     let passphrase = again(|| prompt_secret(&"Passphrase of the export: "))?;
-    while_busy(NOT_YET, || {
+    retrying(NOT_YET, || {
         // This takes a moment. Ctrl-C then would end mpass without a word.
         uninterrupted(|| {
             let export = decrypt_export(file, &passphrase).map_err(|error| match error {
@@ -175,14 +175,14 @@ fn too_large_to_export(limit: &'static str) -> Safe {
 }
 
 fn import(session: &mut Session, plan: &ImportPlan) -> Result<(), CliError> {
-    let done = while_busy(NOT_YET, || {
+    let done = retrying(NOT_YET, || {
         // Ctrl-C now would leave the user without an answer.
         let done = uninterrupted(|| {
             tell(&[&"Importing..."])?;
             Ok(session.import(plan))
         })?;
         match done {
-            Err(CoreError::Busy) => Err(CoreError::Busy.into()),
+            Err(error @ (CoreError::Busy | CoreError::DiskFull)) => Err(error.into()),
             done => Ok(done),
         }
     });
@@ -194,7 +194,7 @@ fn import(session: &mut Session, plan: &ImportPlan) -> Result<(), CliError> {
 fn failed(error: CoreError) -> CliError {
     match &error {
         // The only one after which something may have been imported.
-        CoreError::Io(cause) => {
+        CoreError::OutcomeUnknown(cause) => {
             let text = format!(
                 "The disk failed during the import. It may or may not have been saved: check \
                  `mpass list` before trying again. ({cause})"
@@ -354,9 +354,15 @@ mod tests {
     fn failures_say_whether_something_was_imported() {
         for (error, text, code) in [
             (
-                CoreError::Io("database error 13".into()),
+                CoreError::OutcomeUnknown("x".into()),
                 "The disk failed during the import. It may or may not have been saved: check \
-                 `mpass list` before trying again. (database error 13)",
+                 `mpass list` before trying again. (x)",
+                1,
+            ),
+            (
+                CoreError::ReadOnly,
+                "Nothing was imported. Reason: the data directory can't be written: it, or its \
+                 disk, is read-only",
                 1,
             ),
             (

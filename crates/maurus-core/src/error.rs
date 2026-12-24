@@ -9,8 +9,8 @@ use crate::{ExportKind, ItemSummary};
 /// Failure of a `maurus-core` operation.
 ///
 /// No variant may carry secret data. `Debug` leaves out the contents of
-/// [`CoreError::Ambiguous`], [`CoreError::Io`] and [`CoreError::IncompleteInit`],
-/// and the title in [`CoreError::BadEntry`].
+/// [`CoreError::Ambiguous`], the title in [`CoreError::BadEntry`], and whatever
+/// can hold a path.
 #[derive(Clone, PartialEq, Eq)]
 pub enum CoreError {
     /// The vault is locked.
@@ -31,6 +31,18 @@ pub enum CoreError {
     /// Reading or writing failed. Only the text of an [`std::io::ErrorKind`]
     /// or a path may go in here, never text derived from a secret.
     Io(String),
+    /// There is no space on the disk of the data directory. Nothing was
+    /// changed.
+    DiskFull,
+    /// The data directory, or its disk, cannot be written. Nothing was changed.
+    ReadOnly,
+    /// The disk failed while a change was being completed. It may have been made
+    /// or not. As [`CoreError::Io`].
+    OutcomeUnknown(String),
+    /// The `secret-key` file at this path does not hold a Secret Key: it is
+    /// damaged or mistyped. One that holds another key is
+    /// [`CoreError::Crypto`].
+    BadSecretKeyFile(String),
     /// The database, or an item in it, was made by another version of this
     /// program, an older or a newer one.
     UnsupportedVersion,
@@ -76,6 +88,10 @@ impl fmt::Debug for CoreError {
             Self::Changed => f.write_str("Changed"),
             Self::Busy => f.write_str("Busy"),
             Self::Io(_) => f.write_str("Io(..)"),
+            Self::DiskFull => f.write_str("DiskFull"),
+            Self::ReadOnly => f.write_str("ReadOnly"),
+            Self::OutcomeUnknown(_) => f.write_str("OutcomeUnknown(..)"),
+            Self::BadSecretKeyFile(_) => f.write_str("BadSecretKeyFile(..)"),
             Self::UnsupportedVersion => f.write_str("UnsupportedVersion"),
             Self::InvalidInput(what) => f.debug_tuple("InvalidInput").field(what).finish(),
             Self::OutOfMemory => f.write_str("OutOfMemory"),
@@ -109,6 +125,22 @@ impl fmt::Display for CoreError {
             Self::Changed => f.write_str("it was changed meanwhile"),
             Self::Busy => f.write_str("the store is busy"),
             Self::Io(cause) => write!(f, "input/output error: {cause}"),
+            Self::DiskFull => f.write_str("the disk is full"),
+            Self::ReadOnly => {
+                f.write_str("the data directory can't be written: it, or its disk, is read-only")
+            }
+            Self::OutcomeUnknown(cause) => write!(
+                f,
+                "the disk failed while a change was being saved, so it may have been saved or \
+                 not: {cause}"
+            ),
+            Self::BadSecretKeyFile(path) => write!(
+                f,
+                "{path} does not hold a valid Secret Key: the file is damaged or mistyped. \
+                 Compare it with the key you wrote down, M1-..., which has to be alone in it, on \
+                 one line. Correct it with a text editor, or restore the file from a backup of \
+                 the data directory. Leave the other files as they are."
+            ),
             Self::UnsupportedVersion => f.write_str(
                 "this vault was made by another version of mpass, an older or a newer one, and \
                  this version cannot read it. It is not damaged: keep it. The version that made \

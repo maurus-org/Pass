@@ -3,13 +3,13 @@
 
 use maurus_core::{CoreError, PasswordChanged};
 
-use super::{again, tell, tell_or_warn, unlock_with_password};
+use super::{To, again, tell, tell_or_warn, unlock_with_password};
 use crate::error::CliError;
 use crate::prompt::{prompt_new_password, uninterrupted};
 use crate::render::Piece;
 
 pub fn run() -> Result<(), CliError> {
-    let (mut session, old) = unlock_with_password()?;
+    let (mut session, old) = unlock_with_password(To::Change)?;
     let new = again(|| prompt_new_password(&"New master password (at least 12 characters): "))
         .map_err(unchanged)?;
     // Ctrl-C now would leave the user without an answer.
@@ -37,8 +37,8 @@ fn in_effect(changed: &PasswordChanged) -> Vec<&'static dyn Piece> {
     let mut parts: Vec<&dyn Piece> = vec![&"Your new master password is now in effect."];
     if !changed.wal_truncated {
         parts.push(
-            &"\nAnother program was using the vault, so your keys may remain on this disk, locked \
-              with the old password, until the next change to the vault.",
+            &"\nAnother program was using the vault, or the disk is full. So your keys may remain \
+              on this disk, locked with the old password, until the next change to the vault.",
         );
     }
     // The account keys stay the same: they are only sealed again.
@@ -54,7 +54,7 @@ fn in_effect(changed: &PasswordChanged) -> Vec<&'static dyn Piece> {
 /// An error of `Session::change_password`.
 fn failed(error: CoreError) -> CliError {
     let text = match &error {
-        CoreError::Io(cause) => format!(
+        CoreError::OutcomeUnknown(cause) => format!(
             "The disk failed during the change. Keep BOTH passwords and check which one unlocks. \
              ({cause})"
         ),
@@ -110,7 +110,7 @@ mod tests {
     fn every_failure_says_which_password_is_valid() {
         for (error, start, code) in [
             (
-                CoreError::Io("vault.db: other error".into()),
+                CoreError::OutcomeUnknown("vault.db: other error".into()),
                 "The disk failed during the change. Keep BOTH passwords and check which one \
                  unlocks. (vault.db: other error)",
                 1,
@@ -125,6 +125,18 @@ mod tests {
                 "This command changed nothing. The account was changed meanwhile, most likely by \
                  another `mpass passwd`. Check which password unlocks.",
                 6,
+            ),
+            (
+                CoreError::DiskFull,
+                "This command changed nothing. Your old password is still valid. Reason: the \
+                 disk is full",
+                1,
+            ),
+            (
+                CoreError::Io("x".into()),
+                "This command changed nothing. Your old password is still valid. Reason: \
+                 input/output error: x",
+                1,
             ),
             (
                 CoreError::OutOfMemory,

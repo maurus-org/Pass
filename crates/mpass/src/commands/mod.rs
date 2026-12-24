@@ -43,6 +43,15 @@ pub fn run(command: Command, warnings: &[&'static str]) -> Result<(), CliError> 
     }
 }
 
+/// What there is in a data directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Present {
+    Nothing,
+    /// A vault that can only be read.
+    ReadOnly,
+    Vault,
+}
+
 /// Whether there is a vault. Everything that can be wrong without the password
 /// being so is reported here, before it is asked for.
 ///
@@ -50,22 +59,28 @@ pub fn run(command: Command, warnings: &[&'static str]) -> Result<(), CliError> 
 /// [`CoreError::Io`] if the directory is not private;
 /// [`CoreError::IncompleteInit`] if `vault.db` is missing but files that
 /// belong to one are there; [`CliError::NoSecretKey`]; errors of
-/// [`Session::check`].
-fn has_vault(dir: &mut DataDir) -> Result<bool, CliError> {
+/// [`Session::check`] and [`Session::check_secret_key`].
+fn look_for_vault(dir: &mut DataDir) -> Result<Present, CliError> {
     match dir.check_permissions() {
         Ok(()) => {}
-        Err(CoreError::NotFound) => return Ok(false),
+        Err(CoreError::NotFound) => return Ok(Present::Nothing),
         Err(error) => return Err(error.into()),
     }
     let db = dir.db_path();
     let secret_key = dir.secret_key_path();
     if exists(&db)? {
-        Session::check(dir)?;
+        let writable = Session::check(dir)?;
         // Not secret, unlike what is in it: any `ls` shows it.
         if !exists(&secret_key)? {
             return Err(CliError::NoSecretKey(secret_key.display().to_string()));
         }
-        return Ok(true);
+        // Nor is whether it can be a key at all: that says nothing about which.
+        Session::check_secret_key(dir)?;
+        return Ok(if writable {
+            Present::Vault
+        } else {
+            Present::ReadOnly
+        });
     }
     let side = |suffix: &str| {
         let mut name = OsString::from(&db);
@@ -83,7 +98,7 @@ fn has_vault(dir: &mut DataDir) -> Result<bool, CliError> {
             ))));
         }
     }
-    Ok(false)
+    Ok(Present::Nothing)
 }
 
 /// Whether anything, a dangling symlink included, is at `path`.
@@ -99,23 +114,36 @@ fn exists(path: &Path) -> Result<bool, CliError> {
     }
 }
 
-/// Asks for the master password and opens the account.
-fn unlock() -> Result<Session, CliError> {
-    unlock_with_password().map(|(session, _)| session)
+/// What a command does with the vault.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum To {
+    Read,
+    Change,
+}
+
+/// Asks for the master password and opens the account. If it is [`To::Change`]
+/// something that can only be read, that is told before any question.
+fn unlock(to: To) -> Result<Session, CliError> {
+    unlock_with_password(to).map(|(session, _)| session)
 }
 
 /// [`unlock`], and the password.
-fn unlock_with_password() -> Result<(Session, SecretString), CliError> {
+fn unlock_with_password(to: To) -> Result<(Session, SecretString), CliError> {
     let mut dir = DataDir::resolve()?;
-    if !has_vault(&mut dir)? {
-        return Err(CliError::NoVault);
+    let no_vault = |dir: &DataDir| CliError::NoVault(dir.root.display().to_string());
+    match look_for_vault(&mut dir)? {
+        Present::Nothing => return Err(no_vault(&dir)),
+        Present::ReadOnly if to == To::Change => {
+            return Err(failed_write(CoreError::ReadOnly, "nothing was changed"));
+        }
+        Present::ReadOnly | Present::Vault => {}
     }
     let password = again(|| prompt_secret(&"Master password: "))?;
     let session = Session::unlock(&dir, &password).map_err(|error| match error {
         // Only here is it a matter of the password.
         CoreError::Crypto => CliError::UnlockFailed,
         // It was there a moment ago.
-        CoreError::NotFound => CliError::NoVault,
+        CoreError::NotFound => no_vault(&dir),
         error => error.into(),
     })?;
     Ok((session, password))
@@ -132,30 +160,49 @@ fn again<T>(mut ask: impl FnMut() -> Result<T, CliError>) -> Result<T, CliError>
     }
 }
 
-/// Does `work`. While another program keeps the vault busy, offers to try again,
-/// so that what the user has typed is not lost. `nothing_yet` says that nothing
-/// has happened so far.
+/// Does `work`. While another program keeps the vault busy, or the disk is full,
+/// offers to try again, so that what the user has typed is not lost.
+/// `nothing_yet` says that nothing has happened so far.
 ///
 /// # Errors
-/// [`CoreError::Busy`] if the user does not want to; else those of `work`.
-fn while_busy<T>(
+/// [`CoreError::Busy`] or [`CoreError::DiskFull`] if the user does not want to;
+/// else those of `work`.
+fn retrying<T>(
     nothing_yet: &'static str,
     mut work: impl FnMut() -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     loop {
-        match work() {
-            Err(CliError::Core(CoreError::Busy)) => {
-                tell(&[
-                    &"The vault is busy: another program is using it. ",
-                    &nothing_yet,
-                ])?;
-                if !confirm(&"Try again? [Y/n] ", true)? {
-                    return Err(CoreError::Busy.into());
-                }
+        let (error, why) = match work() {
+            Err(CliError::Core(error @ CoreError::Busy)) => {
+                (error, "The vault is busy: another program is using it. ")
+            }
+            Err(CliError::Core(error @ CoreError::DiskFull)) => {
+                (error, "The disk is full: make some room on it first. ")
             }
             done => return done,
+        };
+        tell(&[&why, &nothing_yet])?;
+        if !confirm(&"Try again? [Y/n] ", true)? {
+            return Err(error.into());
         }
     }
+}
+
+/// An error of a command that changes the vault, so that it says whether it did.
+/// `nothing` says that it did not, as in "nothing was saved".
+fn failed_write(error: CoreError, nothing: &str) -> CliError {
+    let text = match &error {
+        CoreError::Busy => return CliError::Conflict(format!("the vault is busy; {nothing}")),
+        CoreError::DiskFull | CoreError::ReadOnly | CoreError::Io(_) => {
+            format!("{error}; {nothing}")
+        }
+        CoreError::OutcomeUnknown(cause) => format!(
+            "The disk failed at the last moment. The change may or may not have been made: check \
+             that before you try again. ({cause})"
+        ),
+        _ => return error.into(),
+    };
+    CliError::Told(text, Box::new(error.into()))
 }
 
 /// Adds the title to [`CoreError::BadEntry`], which leaves it out because whoever

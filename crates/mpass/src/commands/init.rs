@@ -2,10 +2,10 @@
 
 use maurus_core::{DataDir, KdfParams, SecretKey, Session};
 
-use super::{again, has_vault, tell, unlock};
+use super::{Present, To, again, export::shown, failed_write, look_for_vault, tell, unlock};
 use crate::error::CliError;
 use crate::prompt::{print_to_tty, prompt_line, prompt_new_password};
-use crate::render::{join, safe, say, warn};
+use crate::render::{Piece, join, safe, say, warn};
 
 const KEEP_IT_SAFE: &str = "\
 Write this down and keep it safe. You need it plus your master password to \
@@ -16,20 +16,24 @@ your account.";
 pub fn init(warnings: &[&'static str]) -> Result<(), CliError> {
     let mut dir = DataDir::resolve()?;
     // Checked again by `Session::init`; here it saves typing a password.
-    if has_vault(&mut dir)? {
+    if look_for_vault(&mut dir)? != Present::Nothing {
         return Err(CliError::Usage(format!(
             "there is already a vault in {}; nothing was changed. `mpass emergency-kit` shows its \
              Secret Key",
-            dir.root.display()
+            // Line breaks in the text of this error are kept.
+            shown(&dir.root).text()
         )));
     }
+    let nothing_made = |error| failed_write(error, "no vault was created");
+    dir.check_writable().map_err(nothing_made)?;
     for warning in warnings {
         warn(&[&"warning: ", warning]);
     }
+    tell(&[&"Your vault will be created in ", &shown(&dir.root)])?;
     let (session, key) = {
         let password =
             again(|| prompt_new_password(&"New master password (at least 12 characters): "))?;
-        Session::init(&dir, &password, KdfParams::DEFAULT)?
+        Session::init(&dir, &password, KdfParams::DEFAULT).map_err(nothing_made)?
     };
     // Everything is on disk. Whatever happens from here on, the vault stays.
     drop(session);
@@ -46,7 +50,7 @@ pub fn init(warnings: &[&'static str]) -> Result<(), CliError> {
 
 /// Shows the Secret Key again.
 pub fn emergency_kit() -> Result<(), CliError> {
-    let session = unlock()?;
+    let session = unlock(To::Read)?;
     show_key(&session.secret_key()?)
 }
 

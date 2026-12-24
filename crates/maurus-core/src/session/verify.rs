@@ -390,7 +390,7 @@ mod tests {
     use secrecy::SecretString;
 
     use super::*;
-    use crate::{DataDir, Session};
+    use crate::{DataDir, Session, Store};
 
     fn session() -> (tempfile::TempDir, Session, VaultId) {
         let tmp = tempfile::tempdir().unwrap();
@@ -445,6 +445,36 @@ mod tests {
             Err(CoreError::Integrity(reason)) => reason,
             other => panic!("expected an integrity error, got {other:?}"),
         }
+    }
+
+    /// A read that cannot store the newer head must not pass for one that has:
+    /// going back to the older one would not be noticed later.
+    #[test]
+    fn longer_log_is_only_read_if_its_head_can_be_stored() {
+        let (_tmp, mut session, vault) = session();
+        let newest = session.store.read(|tx| tx.get_head(vault)).unwrap();
+        let newest = newest.unwrap();
+        let previous = session
+            .store
+            .read(|tx| Ok(tx.load_log(vault)?.swap_remove(0).1))
+            .unwrap();
+        let previous: [u8; 32] = Sha256::digest(&previous).into();
+        assert_eq!(newest.len, 2);
+        session
+            .store
+            .tx(|tx| tx.put_head(vault, 1, &previous))
+            .unwrap();
+
+        let path = session.dir.db_path();
+        let closed = std::mem::replace(&mut session.store, Store::in_memory());
+        closed.close().unwrap();
+        session.store = Store::open_as_if_read_only(&path);
+        assert_eq!(session.list_vaults(), Err(CoreError::ReadOnly));
+
+        session.store = Store::open(&path).unwrap();
+        session.list_vaults().unwrap();
+        let stored = session.store.read(|tx| tx.get_head(vault)).unwrap();
+        assert_eq!(stored, Some(newest));
     }
 
     #[test]

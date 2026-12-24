@@ -16,6 +16,9 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{Access, access};
+use rustix::io::Errno;
+
 use crate::CoreError;
 use crate::store::io_error;
 
@@ -171,6 +174,9 @@ impl DataDir {
                 root.display()
             )));
         }
+        // Before the directories above, which then belong to that user too, as
+        // with `sudo mpass`.
+        check_owner(&root, &meta, euid)?;
         let root = fs::canonicalize(&root).map_err(|error| io_error(&error, &root))?;
         if let Some(parent) = root.parent() {
             check_ancestors(parent, euid)?;
@@ -189,6 +195,22 @@ impl DataDir {
         }
         self.root = root;
         Ok(())
+    }
+
+    /// Whether [`DataDir::create_secure`] could make the directory, or, if there
+    /// is one, whether files can be made in it. Only looks, so that nobody chooses
+    /// a password in vain.
+    ///
+    /// # Errors
+    /// [`CoreError::ReadOnly`] if not.
+    pub fn check_writable(&self) -> Result<(), CoreError> {
+        let root = normalize(&self.root);
+        // Whatever else is wrong is for `create_secure` to tell.
+        let existing = root.ancestors().find(|dir| fs::metadata(dir).is_ok());
+        match existing.map(|dir| access(dir, Access::WRITE_OK | Access::EXEC_OK)) {
+            Some(Err(Errno::ROFS | Errno::ACCESS | Errno::PERM)) => Err(CoreError::ReadOnly),
+            _ => Ok(()),
+        }
     }
 
     /// The database file.
@@ -225,7 +247,8 @@ fn check_trusted_dir(path: &Path, euid: u32) -> Result<(), CoreError> {
     }
     if !trusted_owner(meta.uid(), euid) {
         return Err(CoreError::Io(format!(
-            "{shown} belongs to another user: move the data directory"
+            "{shown} belongs to another user: run mpass as that user, or use another data \
+             directory"
         )));
     }
     if others_can_rename(meta.mode()) {
@@ -264,14 +287,25 @@ pub(crate) fn check_private_file(path: &Path, meta: &Metadata, euid: u32) -> Res
     Ok(())
 }
 
+/// Never advises to give anything to root: who runs mpass as root by mistake
+/// would lock out the owner.
+fn check_owner(path: &Path, meta: &Metadata, euid: u32) -> Result<(), CoreError> {
+    if meta.uid() == euid {
+        return Ok(());
+    }
+    let shown = path.display();
+    Err(CoreError::Io(if meta.is_dir() || euid == 0 {
+        format!("{shown} belongs to another user: run mpass as its owner")
+    } else {
+        // In a directory of this user, as after restoring a backup as root.
+        format!("{shown} belongs to another user: as root, run chown {euid} {shown}")
+    }))
+}
+
 /// Owned by `euid`, with no group or other permission bits.
 fn check_private(path: &Path, meta: &Metadata, euid: u32, fix: &str) -> Result<(), CoreError> {
     let shown = path.display();
-    if meta.uid() != euid {
-        return Err(CoreError::Io(format!(
-            "{shown} belongs to another user: run chown {euid} {shown}"
-        )));
-    }
+    check_owner(path, meta, euid)?;
     if meta.mode() & 0o077 != 0 {
         return Err(CoreError::Io(format!(
             "permissions too open on {shown}: run chmod {fix} {shown}"
@@ -489,6 +523,36 @@ mod tests {
         let other = meta.uid().wrapping_add(1);
         let message = io_message(check_private(&dir.db_path(), &meta, other, "600"));
         assert!(message.contains("belongs to another user"), "{message}");
+        assert!(message.contains(&format!("chown {other} ")), "{message}");
+    }
+
+    /// As when a user types `sudo mpass`: nothing may be given to root.
+    #[test]
+    fn root_is_told_to_run_as_the_owner() {
+        let (tmp, dir) = set_up();
+        for path in [dir.root.clone(), dir.db_path()] {
+            let meta = fs::symlink_metadata(&path).unwrap();
+            for euid in [0, meta.uid().wrapping_add(1)] {
+                if euid == meta.uid() || (euid != 0 && !meta.is_dir()) {
+                    continue;
+                }
+                let message = io_message(check_owner(&path, &meta, euid));
+                assert!(message.ends_with("run mpass as its owner"), "{message}");
+            }
+        }
+        if !rustix::process::geteuid().is_root() {
+            return;
+        }
+        // The directory above belongs to that user too, but is not the point.
+        for path in [tmp.path(), &dir.root] {
+            std::os::unix::fs::chown(path, Some(65534), None).unwrap();
+        }
+        let expected = format!(
+            "{} belongs to another user: run mpass as its owner",
+            dir.root.display()
+        );
+        assert_eq!(io_message(dir.clone().check_permissions()), expected);
+        assert_eq!(io_message(dir.clone().create_secure()), expected);
     }
 
     fn resolve(

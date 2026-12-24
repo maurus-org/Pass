@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use maurus_core::{ItemKind, Zeroizing, totp_now};
 
 use super::item::{NO_ITEM_NAME, find};
-use super::{copy, not_empty, unlock};
+use super::{To, copy, not_empty, unlock};
 use crate::error::CliError;
 use crate::render::{Label, Piece, Safe, join, print, safe, warn};
 
@@ -13,7 +13,7 @@ use crate::render::{Label, Piece, Safe, join, print, safe, warn};
 /// and how long it lasts. Or copies it.
 pub fn run(query: &str, copy: bool) -> Result<(), CliError> {
     not_empty(query, NO_ITEM_NAME)?;
-    let mut session = unlock()?;
+    let mut session = unlock(To::Read)?;
     let found = find(&mut session, query)?;
     let ItemKind::Login {
         totp: Some(secret), ..
