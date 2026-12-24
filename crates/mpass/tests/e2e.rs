@@ -374,6 +374,7 @@ fn e2e_init_then_add_list_show() {
         ("Title: ", "Mail"),
         ("Username", "alice"),
         ("Password", "pw-SECRET"),
+        (AGAIN, "pw-SECRET"),
         ("Web address", "https://mail.example"),
         ("Another web address", ""),
         // A digit that base32 does not have.
@@ -391,6 +392,7 @@ fn e2e_init_then_add_list_show() {
         ("Field name: ", "pin"),
         ("Hide its value? [Y/n]", ""),
         ("Value", "pin-SECRET"),
+        (AGAIN, "pin-SECRET"),
         ("Add a custom field? [y/N]", "y"),
         ("Field name: ", "plan"),
         ("Hide its value? [Y/n]", "n"),
@@ -758,11 +760,16 @@ fn e2e_hostile_title_is_escaped() {
     assert!(shown.contains(&format!("one\r\n{ESCAPED}")), "{shown}");
     // Password, TOTP secret, notes and the hidden field.
     assert_eq!(shown.matches("not the exact value").count(), 4, "{shown}");
-    // Only where that gives the exact value: not the TOTP secret or the notes.
-    for (command, times) in [("ITEM --copy`", 1), ("ITEM FIELD --copy`", 1)] {
-        let hint = format!("To copy the exact value: `mpass get {command}");
-        assert_eq!(shown.matches(&hint).count(), times, "{shown}");
+    // Only where that gives the exact value, not for the TOTP secret or the notes,
+    // and not without a warning.
+    for command in ["ITEM --copy`", "ITEM FIELD --copy`"] {
+        let hint = format!(
+            "(Careful: it holds control characters, so pasted into a terminal it could run \
+             commands. `mpass get {command} copies the exact value.)"
+        );
+        assert_eq!(shown.matches(&hint).count(), 1, "{shown}");
     }
+    assert!(!shown.contains("To copy the exact value"), "{shown}");
 
     let (code, shown) = home.run(&["show", "Bank"]);
     assert_eq!(code, 5);
@@ -856,7 +863,7 @@ fn e2e_secret_never_in_argv() {
         (&["list"], vault),
         (&["show"], &["--help", "--reveal"]),
         (&["get"], &["--copy", "--help"]),
-        (&["edit"], help),
+        (&["edit"], &["--copy", "--generate", "--help"]),
         (&["rm"], help),
         (
             &["gen"],
@@ -1067,6 +1074,7 @@ fn e2e_edit() {
         ("Title [Mail]", "Post"),
         ("Username [alice]", "-"),
         ("New password", "new-SECRET"),
+        (AGAIN, "new-SECRET"),
         ("replaces them all", "https://a.example"),
         ("Another web address", "https://b.example"),
         ("Another web address", ""),
@@ -1082,6 +1090,7 @@ fn e2e_edit() {
         (ASK_NOTES, "other\n\x04"),
         ("Field “pin”", "c"),
         ("New value (not shown", "1234"),
+        (AGAIN, "1234"),
         ("Field “plan”", "r"),
         ("Field “plan”", "-"),
         ("Add a custom field? [y/N]", "y"),
@@ -1926,6 +1935,251 @@ fn e2e_edit_enter_keeps_and_dash_removes() {
     assert_eq!(urls, ["https://a.example"]);
     assert_eq!(fields.len(), 2);
     assert!(fields.iter().all(|field| field.value.is_empty()));
+}
+
+/// A slip in something that nobody can see while typing it.
+#[test]
+fn e2e_hidden_values_are_typed_twice() {
+    const DIFFER: &str = "the two entries do not match";
+    let home = with_mail();
+    let mut term = home.start(&["edit", "Mail"]);
+    term.answers(&[
+        (ASK_PASSWORD, PASSWORD),
+        ("Title [Mail]", "Post"),
+        ("Username", ""),
+        ("New password", "new-SECRET"),
+        (AGAIN, "new-SECRETT"),
+        ("New password", "new-SECRET"),
+        (AGAIN, ""),
+        ("New password", "new-SECRET"),
+        (AGAIN, "new-SECRET"),
+        ("New web address", ""),
+        // Its code is shown instead.
+        ("New TOTP", "MFRGGZDFMZTWQ2LKMFRGGZDFMZTWQ2LK"),
+        ("Compare it with the site", ""),
+        ("Notes (Enter", ""),
+        ("“pin”", "c"),
+        ("New value", "1-SECRET"),
+        (AGAIN, "2-SECRET"),
+        // The present one can still be kept.
+        ("New value", ""),
+        ("“plan”", "c"),
+        // This can be seen.
+        ("New value", "paid"),
+        ("Add a custom field? [y/N]", "y"),
+        ("Field name: ", "puk"),
+        ("Hide its value? [Y/n]", ""),
+        ("Value", "3-SECRET"),
+        (AGAIN, "4-SECRET"),
+        ("Value", "5-SECRET"),
+        (AGAIN, "5-SECRET"),
+        ("Add a custom field? [y/N]", ""),
+    ]);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    assert_eq!(shown.matches(DIFFER).count(), 4, "{shown}");
+    assert!(!shown.contains("SECRET"), "{shown}");
+    let mut expected = mail();
+    expected.title = "Post".to_owned();
+    if let ItemKind::Login { password, totp, .. } = &mut expected.kind {
+        *password = secret("new-SECRET");
+        *totp = Some(secret("MFRGGZDFMZTWQ2LKMFRGGZDFMZTWQ2LK"));
+    }
+    expected.fields[1].value = secret("paid");
+    expected.fields.push(field("puk", "5-SECRET", true));
+    assert_item(&home, "Post", &expected);
+
+    // `add`, where a password can be left out after a slip too.
+    let mut term = home.start(&["add", "login"]);
+    term.answers(&[
+        (ASK_PASSWORD, PASSWORD),
+        ("Title: ", "Bank"),
+        ("Username", ""),
+        ("Password", "a-SECRET"),
+        (AGAIN, "b-SECRET"),
+        ("Password", ""),
+        ("Web address", ""),
+        ("TOTP", ""),
+        ("Add notes?", ""),
+        ("Add a custom field?", ""),
+    ]);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("No password was stored"), "{shown}");
+}
+
+fn password_of(home: &Home, title: &str) -> Zeroizing<String> {
+    let ItemKind::Login { password, .. } = &home.item(title).kind else {
+        panic!("no login");
+    };
+    password.clone()
+}
+
+#[test]
+fn e2e_edit_generates_a_password() {
+    let home = Home::with(|session| {
+        add(session, &mail());
+        add(session, &note("Wifi"));
+    });
+    let edit = |copy: bool| {
+        let args = ["edit", "Mail", "--generate", "--copy"];
+        let mut command = home.command(MPASS, &args[..if copy { 4 } else { 3 }]);
+        command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+        let mut term = Term::start(command);
+        term.answer(ASK_PASSWORD, PASSWORD);
+        term.wait_for("The present password of ");
+        term.wait_for("“Mail” (“alice”, vault “Personal”) will be replaced");
+        term
+    };
+
+    // Enter alone changes nothing.
+    let mut term = edit(false);
+    term.answer("[y/N]", "");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 1, "{shown}");
+    assert!(!shown.contains("SECRET"), "{shown}");
+    assert_item(&home, "Mail", &mail());
+
+    // Nor does a failure to save.
+    let mut term = edit(true);
+    let mut store = Store::open(&home.data().db_path()).unwrap();
+    store
+        .tx(|_| {
+            term.answer("[y/N]", "y");
+            term.answer("Try again? [Y/n]", "n");
+            term.wait_for("mpass: the vault is busy; nothing was saved\r\n");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(term.finish().0, 6);
+    assert_item(&home, "Mail", &mail());
+
+    let mut term = edit(false);
+    term.answer("[y/N]", "y");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    let new = password_of(&home, "Mail");
+    assert_eq!(new.len(), 20);
+    assert!(
+        !shown.contains(&**new) && !shown.contains("SECRET"),
+        "{shown}"
+    );
+    assert!(shown.contains(" --reveal`"), "{shown}");
+    let mut expected = mail();
+    if let ItemKind::Login { password, .. } = &mut expected.kind {
+        password.clone_from(&new);
+    }
+    assert_item(&home, "Mail", &expected);
+
+    // Without a clipboard it is saved all the same, and that is said.
+    let mut term = edit(true);
+    term.answer("[y/N]", "y");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 3, "{shown}");
+    let newer = password_of(&home, "Mail");
+    assert_ne!(newer, new);
+    assert!(
+        !shown.contains(&**newer) && !shown.contains(&**new),
+        "{shown}"
+    );
+    assert!(shown.contains("Saved "), "{shown}");
+    assert!(
+        shown.contains("The new password is saved, but not copied"),
+        "{shown}"
+    );
+
+    let (code, shown) = home.run(&["edit", "Wifi", "--generate"]);
+    assert_eq!(code, 1, "{shown}");
+    assert!(
+        shown.contains("is a note, which has no password"),
+        "{shown}"
+    );
+    // Only a generated one can be copied.
+    assert_eq!(
+        home.plain(&["edit", "Mail", "--copy"]).status.code(),
+        Some(1)
+    );
+}
+
+/// An escape sequence can end what protects a terminal from pasted commands.
+#[test]
+fn e2e_copying_control_characters_is_asked_about() {
+    let evil = "\u{1b}[201~echo pwned-SECRET\u{1b}";
+    let home = Home::with(|session| {
+        let mut item = mail();
+        item.title = "Evil".to_owned();
+        if let ItemKind::Login {
+            password, username, ..
+        } = &mut item.kind
+        {
+            *password = secret(evil);
+            // Harmless, although it cannot be seen.
+            *username = "a\u{200b}".to_owned();
+        }
+        item.fields[0].value = secret("\u{9b}31m");
+        item.fields[1].value = secret("\u{7f}");
+        add(session, &item);
+    });
+    for (field, asked) in [
+        ("password", true),
+        ("pin", true),
+        ("plan", true),
+        ("username", false),
+        ("url", false),
+    ] {
+        let start = || {
+            let mut command = home.command(MPASS, &["get", "Evil", field, "--copy"]);
+            command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+            let mut term = Term::start(command);
+            term.answer(ASK_PASSWORD, PASSWORD);
+            term
+        };
+        let mut term = start();
+        if asked {
+            term.wait_for("Careful: ");
+            term.wait_for(
+                " holds control characters. Pasted into a terminal, it could run commands.",
+            );
+            term.answer("Copy it anyway? [y/N]", "");
+            let (code, shown) = term.finish();
+            assert_eq!(code, 1, "{shown}");
+            assert!(shown.ends_with("mpass: nothing was copied\r\n"), "{shown}");
+            assert!(!shown.contains("SECRET"), "{shown}");
+            term = start();
+            term.answer("Copy it anyway? [y/N]", "y");
+        }
+        // It would have been copied.
+        let (code, shown) = term.finish();
+        assert_eq!(code, 3, "{field}: {shown}");
+        assert_eq!(shown.contains("Careful"), asked, "{shown}");
+    }
+}
+
+/// As while a prompt is there, nothing that is typed is shown, and the keys that
+/// stop the program do.
+#[test]
+fn e2e_nothing_is_shown_while_unlocking() {
+    let home = with_mail();
+    let mut store = Store::open(&home.data().db_path()).unwrap();
+    // Unlocking with these takes long, and then fails.
+    let mut account = store.read(|tx| tx.get_account()).unwrap().unwrap();
+    account.kdf.t = 20;
+    account.kdf.m_kib = 1024 * 1024;
+    store.tx(|tx| tx.put_account(&account)).unwrap();
+    drop(store);
+    for key in ["\x03", "\x1c"] {
+        let mut term = home.start(&["list"]);
+        term.answer(ASK_PASSWORD, PASSWORD);
+        term.wait_for("\r\n");
+        term.type_in(b"typed-ahead-SECRET\nmore-SECRET");
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        term.type_in(key.as_bytes());
+        let (code, shown) = term.finish();
+        assert!(start.elapsed() < Duration::from_secs(3), "{shown}");
+        assert_eq!(code, 1, "{shown}");
+        assert_eq!(shown, format!("{ASK_PASSWORD}\r\nmpass: cancelled\r\n"));
+    }
 }
 
 /// Two lines that cannot be accepted among good ones, some of which look like
@@ -3897,6 +4151,39 @@ fn e2e_import_disk_failure_text() {
 }
 
 #[test]
+fn e2e_import_warns_about_control_characters_and_many_items() {
+    let home = Home::with(|_| {});
+    let few = export_of(&home, "few", |session| {
+        add(session, &mail());
+        // Neither its notes nor its title can be copied.
+        let mut harmless = note("a\u{1b}b");
+        harmless.notes = secret("two\nlines\u{1b}");
+        add(session, &harmless);
+    });
+    let shown = import(&home, &few);
+    assert!(!shown.contains("control characters"), "{shown}");
+    assert!(!shown.contains("one by one"), "{shown}");
+
+    let evil = export_of(&home, "evil", |session| {
+        for n in 0..3 {
+            let mut item = mail();
+            item.fields[n % 2].value = secret("x-SECRET\u{1b}");
+            add(session, &item);
+        }
+        add(session, &mail());
+    });
+    let shown = import(&home, &evil);
+    assert!(
+        shown.contains(
+            "Careful: 3 items to import have a password or another value with control \
+             characters. Pasted into a terminal, it could run commands."
+        ),
+        "{shown}"
+    );
+    assert!(!shown.contains("SECRET"), "{shown}");
+}
+
+#[test]
 fn e2e_import_shows_at_most_20_vaults() {
     let home = with_mail();
     let file = export_of(&home, "file", |session| {
@@ -4398,6 +4685,27 @@ fn e2e_copy_and_autoclear() {
             .unwrap()
             .contains(&generated)
     );
+
+    // Asked about, and then copied exactly.
+    let evil = "a\u{1b}[201~b\u{7f}";
+    let other = Home::with(|session| {
+        let mut item = mail();
+        item.fields[0].value = secret(evil);
+        add(session, &item);
+    });
+    let mut term = other.start(&["get", "Mail", "pin", "--copy"]);
+    term.answers(&[(ASK_PASSWORD, PASSWORD), ("Copy it anyway? [y/N]", "y")]);
+    assert_eq!(term.finish().0, 0);
+    assert_eq!(pasted().as_deref(), Some(evil));
+
+    let mut term = other.start(&["edit", "Mail", "--generate", "--copy"]);
+    term.answers(&[(ASK_PASSWORD, PASSWORD), ("Go on? [y/N]", "y")]);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    let generated = pasted().unwrap();
+    assert_eq!(generated, *password_of(&other, "Mail"));
+    assert!(!shown.contains(&generated), "{shown}");
+    assert!(shown.contains("Copied the new password of "), "{shown}");
 
     let (text, _) = copy(&["get", "Mail"]);
     let start = Instant::now();

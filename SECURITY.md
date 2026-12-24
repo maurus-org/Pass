@@ -130,6 +130,8 @@ Not protected against:
     or vault name is changed. If the account has items, every imported vault is
     marked "(imported)". If it has none, vaults keep their names, and one called
     like an existing empty vault fills it.
+  - It says how many items have a value with control characters, which could run
+    commands if pasted into a terminal, and warns of more than 5,000 items.
   - It shows what would be added and asks first, and warns of imported titles that
     a command could find in place of yours. That search is limited; if it could
     not compare all titles, it says so, but it always finds equal ones, whatever
@@ -187,6 +189,9 @@ Not protected against:
     own; the clipboard is cleared all the same, but not their memory.
   - Only the clipboard is set, never the primary selection (middle mouse button).
     Selecting a pasted value with the mouse puts it there, and nothing clears it.
+  - A value with control characters, such as one from an imported file, could run
+    commands when it is pasted into a terminal. `mpass` asks before it copies one.
+    Text without them can still be a command: it waits for Enter there.
   - If the helper is killed, as at logout, the value goes from the clipboard with
     it, except where another program has taken it over: there it stays.
   - Copying the same value again within the 30 seconds does not extend them. If
@@ -227,9 +232,10 @@ Not protected against:
   notes, Ctrl-C cancels, and the rest of the paste can then go to whatever reads
   the terminal next, such as the shell. Many terminals filter them; `mpass`
   cannot tell them from keys.
-- A signal sent by another program (`kill`) during a password prompt ends `mpass`
-  at once and can leave the terminal's echo off; `stty sane` turns it on again.
-  Ctrl-C is handled and restores it.
+- What is typed while the vault is being unlocked is neither shown nor used.
+- A signal sent by another program (`kill`) during a password prompt, or while the
+  vault is being unlocked, ends `mpass` at once and can leave the terminal's echo off;
+  `stty sane` turns it on again. Ctrl-C is handled and restores it.
 - If something else turns the echo on during a password prompt, for example a
   shell that resumes a stopped `mpass`, it is turned off again within about
   0.2 seconds. What is typed in between is shown.

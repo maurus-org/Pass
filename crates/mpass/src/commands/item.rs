@@ -7,10 +7,12 @@ use maurus_core::{
     MAX_ITEM_FIELDS, MAX_ITEM_URLS, Session, StoredItem, VaultId, Zeroizing, generate_password,
 };
 
-use super::{To, again, confirm, failed_write, not_empty, retrying, tell, totp, unlock, vault};
+use super::{
+    To, again, confirm, failed_write, has_controls, not_empty, retrying, tell, totp, unlock, vault,
+};
 use crate::cli::AddCommand;
 use crate::error::CliError;
-use crate::prompt::{prompt_choice, prompt_line, prompt_notes, prompt_secret};
+use crate::prompt::{prompt_choice, prompt_line, prompt_notes, prompt_secret, prompt_secret_twice};
 use crate::render::{
     Label, MASK, Piece, Row, Safe, join, look_alikes, name, name_in_row, print, print_row, quoted,
     safe, safe_lines, say, short, short_id, short_quoted,
@@ -44,7 +46,10 @@ pub fn add(command: AddCommand) -> Result<(), CliError> {
             let password = if generate {
                 generate_password(&CharsetOpts::default())?
             } else {
-                ask_secret("Password (not shown as you type; Enter for none): ")?
+                ask_secret(
+                    Mode::Add,
+                    "Password (not shown as you type; Enter for none): ",
+                )?
             };
             let urls = ask_urls(
                 ask_text(&"Web address (Enter for none): ")?,
@@ -267,7 +272,16 @@ fn secret_lines(
     if !text.is_exact() {
         lines.push(join(&[&INEXACT]));
         if let Some(command) = to_copy {
-            lines.push(join(&[&"(To copy the exact value: `", &command, &"`)"]));
+            lines.push(if has_controls(value) {
+                join(&[
+                    &"(Careful: it holds control characters, so pasted into a terminal it could \
+                      run commands. `",
+                    &command,
+                    &"` copies the exact value.)",
+                ])
+            } else {
+                join(&[&"(To copy the exact value: `", &command, &"`)"])
+            });
         }
     }
     lines.push(join(&[label, &text]));
@@ -369,6 +383,18 @@ fn parts(item: &ItemV1) -> Vec<Part<'_>> {
     parts
 }
 
+/// Whether `get` could copy something from the item that [`has_controls`].
+pub fn can_copy_controls(item: &ItemV1) -> bool {
+    parts(item).iter().any(|part| match part {
+        Part::Password(value) => has_controls(value),
+        Part::Username(value) => has_controls(value),
+        Part::Urls(urls) => urls.iter().any(|url| has_controls(url)),
+        // Only its code is copied.
+        Part::Totp(_) => false,
+        Part::Field(field) => has_controls(&field.value),
+    })
+}
+
 /// The part called `name`. As it is written, if there is one: the login's own
 /// before a custom field. Else in any case, if that names only one.
 fn pick<'a>(item: &'a ItemV1, name: &str, label: &Label) -> Result<Part<'a>, CliError> {
@@ -454,9 +480,70 @@ pub fn edit(query: &str) -> Result<(), CliError> {
         return Ok(());
     }
 
-    match save(|| session.update_item(id, revision, &item)) {
+    save_changed(&mut session, id, vault, revision, &item, label)
+}
+
+/// Replaces the password of a login by a generated one, and copies that if `copy`.
+/// Asks nothing else.
+pub fn edit_generate(query: &str, copy: bool) -> Result<(), CliError> {
+    not_empty(query, NO_ITEM_NAME)?;
+    let mut session = unlock(To::Change)?;
+    let Found { id, stored, label } = find(&mut session, query)?;
+    let StoredItem {
+        mut item,
+        vault,
+        revision,
+    } = stored;
+    let line = label.line();
+    let ItemKind::Login { password, .. } = &mut item.kind else {
+        return Err(CliError::Usage(format!(
+            "{} is a note, which has no password",
+            line.text()
+        )));
+    };
+    if password.is_empty() {
+        tell(&[&line, &" has no password yet. It will get a generated one."])?;
+    } else {
+        tell(&[
+            &"The present password of ",
+            &line,
+            &" will be replaced by a generated one, and is not kept. A site often asks for the \
+              present one before it takes a new one: if so, answer n and copy it first.",
+        ])?;
+    }
+    if !confirm(&"Go on? [y/N] ", false)? {
+        return Err(CliError::Cancelled);
+    }
+    let new = generate_password(&CharsetOpts::default())?;
+    // The vault keeps the old one until this is saved.
+    *password = new.clone();
+    save_changed(&mut session, id, vault, revision, &item, label)?;
+    // Its keys are not needed any more.
+    drop(session);
+    let show = join(&[&"`mpass show ", &short_id(&id), &" --reveal`"]);
+    if !copy {
+        say(&[&"Its password was generated. To see it: ", &show]);
+        return Ok(());
+    }
+    let what = join(&[&"the new password of ", &line]);
+    super::copy(&new, &what, show.text()).map_err(|error| {
+        let text = format!("The new password is saved, but not copied. {error}");
+        CliError::Told(text, Box::new(error))
+    })
+}
+
+/// Saves `item`, which was read at `revision` and called `label`, and says so.
+fn save_changed(
+    session: &mut Session,
+    id: ItemId,
+    vault: VaultId,
+    revision: u64,
+    item: &ItemV1,
+    label: Label,
+) -> Result<(), CliError> {
+    match save(|| session.update_item(id, revision, item)) {
         Ok(()) => {
-            say(&[&"Saved ", &self::label(id, &item, label.vault).line()]);
+            say(&[&"Saved ", &self::label(id, item, label.vault).line()]);
             Ok(())
         }
         Err(CliError::Core(CoreError::Changed)) => Err(CliError::Conflict(format!(
@@ -625,9 +712,10 @@ fn ask_name(label: &'static str, if_empty: &'static str) -> Result<String, CliEr
     })
 }
 
-/// A secret exactly as typed, but only spaces count as nothing. May be empty.
-fn ask_secret(label: &'static str) -> Result<Zeroizing<String>, CliError> {
-    let secret = again(|| prompt_secret(&label))?;
+/// A secret exactly as typed, but only spaces count as nothing. May be empty. Asked
+/// for twice, unless the first answer is no value.
+fn ask_secret(mode: Mode, label: &'static str) -> Result<Zeroizing<String>, CliError> {
+    let secret = again(|| prompt_secret_twice(&label, |text| mode.is_none(text)))?;
     let text = secret.expose_secret();
     if text.trim().is_empty() {
         return Ok(Zeroizing::default());
@@ -649,9 +737,15 @@ enum Mode {
 }
 
 impl Mode {
+    /// Whether `text` is an answer that is no value.
+    fn is_none(self, text: &str) -> bool {
+        let text = text.trim();
+        text.is_empty() || (self == Self::Edit && text == "-")
+    }
+
     /// `text`, or nothing if it is a `-` that means so.
     fn value(self, text: Zeroizing<String>) -> Zeroizing<String> {
-        if self == Self::Edit && text.trim() == "-" {
+        if self.is_none(&text) {
             return Zeroizing::default();
         }
         text
@@ -781,12 +875,15 @@ fn edit_username(username: &mut String) -> Result<bool, CliError> {
 
 fn edit_password(password: &mut Zeroizing<String>) -> Result<bool, CliError> {
     if password.is_empty() {
-        let new = ask_secret("Password (not shown as you type; Enter or - for none): ")?;
+        let new = ask_secret(
+            Mode::Edit,
+            "Password (not shown as you type; Enter or - for none): ",
+        )?;
         *password = Mode::Edit.value(new);
         return Ok(!password.is_empty());
     }
     let label = "New password (not shown; Enter keeps the present one, - removes it): ";
-    match Answer::from(ask_secret(label)?) {
+    match Answer::from(ask_secret(Mode::Edit, label)?) {
         Answer::Nothing => return Ok(false),
         Answer::Remove => {
             *password = Zeroizing::default();
@@ -899,6 +996,7 @@ fn edit_fields(fields: &mut Vec<CustomField>) -> Result<bool, CliError> {
             Change::Keep => Answer::Nothing,
             Change::Remove => Answer::Remove,
             Change::Replace if field.hidden => Answer::from(ask_secret(
+                Mode::Edit,
                 "New value (not shown; Enter keeps the present one, - removes the field): ",
             )?),
             Change::Replace => Answer::from(ask_text(
@@ -948,10 +1046,14 @@ fn ask_new_fields(fields: &mut Vec<CustomField>, mode: Mode, max: usize) -> Resu
 
 fn ask_value(hidden: bool, mode: Mode) -> Result<Zeroizing<String>, CliError> {
     let value = match (hidden, mode) {
-        (true, Mode::Add) => ask_secret("Value (not shown as you type; Enter leaves it empty): ")?,
-        (true, Mode::Edit) => {
-            ask_secret("Value (not shown as you type; Enter or - leaves it empty): ")?
-        }
+        (true, Mode::Add) => ask_secret(
+            mode,
+            "Value (not shown as you type; Enter leaves it empty): ",
+        )?,
+        (true, Mode::Edit) => ask_secret(
+            mode,
+            "Value (not shown as you type; Enter or - leaves it empty): ",
+        )?,
         (false, Mode::Add) => ask_text(&"Value (Enter leaves it empty): ")?,
         (false, Mode::Edit) => ask_text(&"Value (Enter or - leaves it empty): ")?,
     };

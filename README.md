@@ -86,6 +86,7 @@ keeps your vault open in the background.
 | `mpass totp ITEM` | Show the current one-time code |
 | `mpass add login`, `mpass add note` | Add an item |
 | `mpass edit ITEM`, `mpass rm ITEM` | Change or delete one |
+| `mpass edit ITEM --generate --copy` | Replace its password by a generated one, and copy that |
 | `mpass gen`, `mpass gen --words` | Make a password of 20 characters, or a passphrase of 6 words |
 | `mpass vault list` | List vaults; also `create`, `rename` and `delete` |
 | `mpass passwd` | Change the master password |
@@ -176,7 +177,8 @@ no Secret Key, so choose a strong passphrase: `mpass gen --words 6` makes one.
 `import` adds the items as new ones and changes nothing that you have. Use it to
 move items to another vault or computer, after `mpass init` there. That is a new
 account with a new Secret Key. If you already have items, the imported vaults are
-marked `(imported)`. Import only files that you made or trust.
+marked `(imported)`. Import only files that you made or trust. With more than 5,000
+items, commands get slow.
 
 `mpass export --plaintext FILE` writes everything as readable JSON. `mpass` cannot
 import that.
@@ -203,7 +205,8 @@ every site: the old ones are known.
 ## The clipboard
 
 `--copy` needs Wayland or X11. The value is cleared after 30 seconds, unless you have
-copied something else. That has limits:
+copied something else. If a value holds control characters, `mpass` asks before it copies
+it: pasted into a terminal, it could run commands. The clipboard has limits:
 
 - Every program that you run can read the clipboard in that time.
 - **Clipboard histories can keep a copy.** `mpass` marks the value as a password, but

@@ -17,6 +17,7 @@ use maurus_core::{
 use rustix::fs::OFlags;
 
 use super::export::{io_error, shown};
+use super::item::can_copy_controls;
 use super::{To, again, confirm, name_entry, retrying, tell, tell_or_warn, unlock};
 use crate::error::CliError;
 use crate::prompt::{prompt_secret, tty_width, uninterrupted};
@@ -26,6 +27,8 @@ use crate::render::{
 
 /// Vaults that are listed one by one.
 const LISTED: usize = 20;
+/// Items above which commands get slow.
+const MANY: usize = 5000;
 const NOT_YET: &str = "Nothing is imported yet.";
 
 pub fn run(path: &Path) -> Result<(), CliError> {
@@ -152,6 +155,14 @@ fn ask(plan: &ImportPlan) -> Result<(), CliError> {
     if let Some(warning) = clash_warning(plan.clashes(), plan.vaults().len(), width) {
         tell(&[&warning])?;
     }
+    let items = || plan.vaults().iter().flat_map(|vault| &vault.items);
+    let with_controls = items().filter(|item| can_copy_controls(item)).count();
+    if let Some(warning) = controls_warning(with_controls) {
+        tell(&[&warning])?;
+    }
+    if let Some(warning) = many_warning(items().count()) {
+        tell(&[&warning])?;
+    }
     if let Some(limit) = plan.export_limit() {
         tell(&[&too_large_to_export(limit)])?;
     }
@@ -164,6 +175,31 @@ fn ask(plan: &ImportPlan) -> Result<(), CliError> {
     } else {
         Err(CliError::Cancelled)
     }
+}
+
+/// For `count` items with something that `mpass get` would ask about.
+fn controls_warning(count: usize) -> Option<Safe> {
+    let what = match count {
+        0 => return None,
+        1 => " to import has",
+        _ => " to import have",
+    };
+    Some(join(&[
+        &"Careful: ",
+        &items(count),
+        &what,
+        &" a password or another value with control characters. Pasted into a terminal, it could \
+          run commands.",
+    ]))
+}
+
+fn many_warning(count: usize) -> Option<Safe> {
+    let text = join(&[
+        &items(count),
+        &" are many: `mpass list` and most other commands will be slow with them, and items can \
+          only be removed one by one.",
+    ]);
+    (count > MANY).then_some(text)
 }
 
 fn too_large_to_export(limit: &'static str) -> Safe {
@@ -398,6 +434,17 @@ mod tests {
         assert_eq!(damaged.exit_code(), 4);
         let text = damaged.to_string();
         assert!(text.starts_with("Nothing was imported. Reason: Vault integrity"));
+    }
+
+    #[test]
+    fn many_items_are_warned_about() {
+        assert!(many_warning(5000).is_none());
+        let text = many_warning(5001).unwrap();
+        assert!(text.text().starts_with("5001 items are many: "));
+        assert!(text.text().ends_with("only be removed one by one."));
+        assert!(controls_warning(0).is_none());
+        let text = controls_warning(1).unwrap();
+        assert!(text.text().starts_with("Careful: 1 item to import has a"));
     }
 
     #[test]

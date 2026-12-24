@@ -16,8 +16,8 @@
 //! that. A terminal that has gone also reads as an end, and is told apart.
 //!
 //! A signal sent from elsewhere (`kill`) still
-//! ends the process at once; if that happens during a prompt without echo, the
-//! echo stays off until the shell or `stty sane` turns it on.
+//! ends the process at once; if that happens during a prompt without echo, or
+//! while the vault is unlocked after one, the echo stays off until the shell or `stty sane` turns it on.
 //!
 //! Something else can also change the terminal during a prompt: a shell when it
 //! resumes a stopped `mpass`, or another program on the same terminal. The
@@ -32,7 +32,9 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::panic::resume_unwind;
 use std::path::Path;
+use std::thread;
 
 use maurus_core::session::MAX_ITEM_PLAINTEXT;
 use maurus_core::{ExposeSecret, SecretString, Zeroizing};
@@ -85,6 +87,45 @@ const CTRL_BACKSLASH: u8 = 0x1c;
 pub fn prompt_secret(label: &impl Piece) -> Result<SecretString, CliError> {
     with_tty(Echo::Off, |input, output| {
         ask_secret(input, output, label.text())
+    })
+}
+
+/// Asks for a secret and does `work` with it. Until that is done, nothing that is
+/// typed is shown or kept, and Ctrl-C and Ctrl-\ stop the program, as in a prompt.
+///
+/// After those keys `work` is left to itself, on a thread of its own, and ends
+/// with the program: let that be next. So it must be something that can be cut
+/// short anywhere.
+///
+/// # Errors
+/// As [`prompt_secret`]; [`CliError::Cancelled`] during `work` too; else those of
+/// `work`.
+pub fn prompt_secret_for<T: Send + 'static>(
+    label: &impl Piece,
+    work: impl FnOnce(SecretString) -> Result<T, CliError> + Send + 'static,
+) -> Result<T, CliError> {
+    with_tty(Echo::Off, |input, output| {
+        let secret = ask_secret(input, output, label.text())?;
+        input.inner.while_working(move || work(secret))
+    })
+}
+
+/// [`prompt_secret`], asked twice, because nobody can see a slip. An answer is
+/// taken at once if `needs_no_second` says so, as for one that stands for
+/// something else.
+///
+/// # Errors
+/// As [`prompt_secret`]; [`CliError::Usage`] too if the two differ.
+pub fn prompt_secret_twice(
+    label: &impl Piece,
+    needs_no_second: impl FnOnce(&str) -> bool,
+) -> Result<SecretString, CliError> {
+    with_tty(Echo::Off, |input, output| {
+        let secret = ask_secret(input, output, label.text())?;
+        if !needs_no_second(secret.expose_secret()) {
+            ask_again(input, output, &secret)?;
+        }
+        Ok(secret)
     })
 }
 
@@ -297,6 +338,52 @@ impl<'tty> PromptMode<'tty> {
             Ok(())
         } else {
             Err(io::Error::other("cannot set up the terminal"))
+        }
+    }
+
+    /// Does `work` on another thread, and meanwhile drops what is typed, except
+    /// for the keys that cancel.
+    fn while_working<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, CliError> + Send + 'static,
+    ) -> Result<T, CliError> {
+        let failed = |error: io::Error| io_error(&error);
+        // Its other end is closed when the thread ends, however that happens.
+        let (done, working) = io::pipe().map_err(failed)?;
+        let worker = thread::Builder::new()
+            .spawn(move || {
+                let _working = working;
+                work()
+            })
+            .map_err(failed)?;
+        let mut typed = Zeroizing::new([0; 4096]);
+        loop {
+            self.hold().map_err(failed)?;
+            let mut ready = [
+                PollFd::new(&done, PollFlags::IN),
+                PollFd::new(self.input, PollFlags::IN),
+            ];
+            match poll(&mut ready, Some(&CHECK_INTERVAL)) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Ok(_) => {}
+                Err(error) => return Err(failed(error.into())),
+            }
+            if !ready[0].revents().is_empty() {
+                return worker.join().unwrap_or_else(|panic| resume_unwind(panic));
+            }
+            match read_terminal(self.input, &mut *typed) {
+                Ok(n)
+                    if typed[..n]
+                        .iter()
+                        .any(|key| [CTRL_C, CTRL_BACKSLASH].contains(key)) =>
+                {
+                    return Err(CliError::Cancelled);
+                }
+                // Ctrl-D among it, which means nothing here.
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) => return Err(failed(error)),
+            }
         }
     }
 }
@@ -531,11 +618,22 @@ fn ask_new_password(
             "this is a commonly used password: choose another one".to_owned(),
         ));
     }
-    let again = ask_secret(input, output, "Type it again: ")?;
-    if again.expose_secret() != text {
-        return Err(CliError::Usage("the two entries do not match".to_owned()));
-    }
+    ask_again(input, output, &password)?;
     Ok(password)
+}
+
+/// Fails unless `secret` is typed a second time.
+fn ask_again(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    secret: &SecretString,
+) -> Result<(), CliError> {
+    let again = ask_secret(input, output, "Type it again: ")?;
+    if again.expose_secret() == secret.expose_secret() {
+        Ok(())
+    } else {
+        Err(CliError::Usage("the two entries do not match".to_owned()))
+    }
 }
 
 /// Whether the password is on the bundled list, whatever its case and Unicode
@@ -1194,6 +1292,72 @@ mod tests {
         let shown = tty.finish();
         assert!(!shown.contains("half"), "{shown}");
         assert!(!shown.contains("bad"), "{shown}");
+    }
+
+    /// Until the work that needs the secret is done, however it ends.
+    #[test]
+    fn echo_stays_off_while_the_secret_is_used() {
+        let name = "prompt::tests::echo_stays_off_while_the_secret_is_used";
+        if test_child::is_child() {
+            let tty = test_child::attach_tty();
+            let before = tcgetattr(&tty).unwrap().local_modes;
+            // Works until something is typed after the secret, or for ever.
+            let ask = |result: Result<u8, CliError>, for_ever: bool| {
+                let (typed, seen) = (Path::new(TTY), &"working ");
+                prompt_secret_for(&"Secret: ", move |secret| {
+                    assert_eq!(secret.expose_secret(), "pw");
+                    print_to(typed, seen).unwrap();
+                    if for_ever {
+                        loop {
+                            thread::park();
+                        }
+                    }
+                    thread::sleep(std::time::Duration::from_millis(500));
+                    result
+                })
+            };
+            let check = || assert_eq!(tcgetattr(&tty).unwrap().local_modes, before);
+            assert_eq!(ask(Ok(7), false), Ok(7));
+            check();
+            assert_eq!(
+                ask(Err(CliError::UnlockFailed), false),
+                Err(CliError::UnlockFailed)
+            );
+            check();
+            for _ in 0..2 {
+                assert_eq!(ask(Ok(7), true), Err(CliError::Cancelled));
+                check();
+            }
+            let panic = std::panic::catch_unwind(|| {
+                prompt_secret_for(&"Secret: ", |_| -> Result<(), _> { panic!("on purpose") })
+            });
+            assert!(panic.is_err());
+            check();
+            return;
+        }
+        let mut tty = OnTty::start(name);
+        for (n, keys) in [
+            // The end of a line, Ctrl-D and a Ctrl-Z do nothing.
+            &b"ahead\nmore\n\x04\x1ahalf"[..],
+            b"ahead\n",
+            b"ahead\nhalf\x03",
+            b"ahead\x1c",
+        ]
+        .iter()
+        .enumerate()
+        {
+            tty.wait_for("Secret: ", n + 1);
+            tty.type_in(b"pw\n");
+            tty.wait_for("working ", n + 1);
+            assert!(!tty.echoes());
+            tty.type_in(keys);
+        }
+        tty.wait_for("Secret: ", 5);
+        tty.type_in(b"pw\n");
+        let shown = tty.finish();
+        for typed in ["ahead", "more", "half", "pw"] {
+            assert!(!shown.contains(typed), "{shown}");
+        }
     }
 
     /// The kernel drops what does not fit in a line. It must not be possible

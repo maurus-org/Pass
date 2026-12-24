@@ -19,7 +19,7 @@ use maurus_core::{CoreError, DataDir, SecretString, Session, Zeroizing};
 use crate::cli::Command;
 use crate::clipboard::{self, CLEAR_AFTER, copy_with_autoclear};
 use crate::error::CliError;
-use crate::prompt::{ANSWER_YES_OR_NO, print_to_tty, prompt_choice, prompt_secret};
+use crate::prompt::{ANSWER_YES_OR_NO, print_to_tty, prompt_choice, prompt_secret_for};
 use crate::render::{Piece, Safe, join, safe, short_quoted, warn};
 
 /// Runs a command. `warnings` are those of `harden_process`.
@@ -32,7 +32,12 @@ pub fn run(command: Command, warnings: &[&'static str]) -> Result<(), CliError> 
         Command::List { query, vault } => item::list(query.as_deref(), vault.as_deref()),
         Command::Show { item, reveal } => item::show(&item.item, reveal),
         Command::Get { item, field, copy } => item::get(&item.item, field.as_deref(), copy),
-        Command::Edit(item) => item::edit(&item.item),
+        Command::Edit {
+            item,
+            generate: true,
+            copy,
+        } => item::edit_generate(&item.item, copy),
+        Command::Edit { item, .. } => item::edit(&item.item),
         Command::Rm(item) => item::rm(&item.item),
         Command::Gen(args) => r#gen::run(&args),
         Command::Totp { item, copy } => totp::run(&item.item, copy),
@@ -138,15 +143,22 @@ fn unlock_with_password(to: To) -> Result<(Session, SecretString), CliError> {
         }
         Present::ReadOnly | Present::Vault => {}
     }
-    let password = again(|| prompt_secret(&"Master password: "))?;
-    let session = Session::unlock(&dir, &password).map_err(|error| match error {
-        // Only here is it a matter of the password.
-        CoreError::Crypto => CliError::UnlockFailed,
-        // It was there a moment ago.
-        CoreError::NotFound => no_vault(&dir),
-        error => error.into(),
-    })?;
-    Ok((session, password))
+    // Asked again only for an answer that cannot be a password.
+    again(|| {
+        let dir = dir.clone();
+        // It takes a moment, in which people start to type the next answer. It only
+        // reads, so it can be cut short.
+        prompt_secret_for(&"Master password: ", move |password| {
+            let session = Session::unlock(&dir, &password).map_err(|error| match error {
+                // Only here is it a matter of the password.
+                CoreError::Crypto => CliError::UnlockFailed,
+                // It was there a moment ago.
+                CoreError::NotFound => no_vault(&dir),
+                error => error.into(),
+            })?;
+            Ok((session, password))
+        })
+    })
 }
 
 /// Asks again while an answer is not acceptable, saying why, so that a slip
@@ -226,9 +238,43 @@ fn name_entry(error: CoreError) -> CliError {
     CliError::Told(text, Box::new(error.into()))
 }
 
+/// Whether `value`, pasted into a terminal, could do more than appear there: a
+/// line break runs a command, and an escape sequence can turn off what protects a
+/// terminal from that.
+fn has_controls(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
 /// Copies `value` and says, on standard error, `what` it was and when it goes.
-/// `otherwise` is what to use without a clipboard.
+/// `otherwise` is what to use without a clipboard. If the value could run commands
+/// where it is pasted, asks first.
 fn copy(value: &Zeroizing<String>, what: &Safe, otherwise: &str) -> Result<(), CliError> {
+    if has_controls(value) {
+        let ask = || {
+            tell(&[
+                &"Careful: ",
+                what,
+                &" holds control characters. Pasted into a terminal, it could run commands.",
+            ])?;
+            confirm(&"Copy it anyway? [y/N] ", false)
+        };
+        let refused = match ask() {
+            Ok(true) => None,
+            Ok(false) => Some(CliError::Cancelled),
+            // Without a terminal there is nobody to say yes.
+            Err(error) => Some(error),
+        };
+        if let Some(error) = refused {
+            let text = match error {
+                CliError::Cancelled => "nothing was copied".to_owned(),
+                _ => format!(
+                    "nothing was copied: the value holds control characters, and nobody could be \
+                     asked about it ({error})"
+                ),
+            };
+            return Err(CliError::Told(text, Box::new(error)));
+        }
+    }
     copy_with_autoclear(value, CLEAR_AFTER).map_err(|error| match error {
         CliError::NoClipboard => CliError::Told(
             format!("No clipboard available; use {otherwise}"),

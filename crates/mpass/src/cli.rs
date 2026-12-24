@@ -89,6 +89,14 @@ To restore on a new computer: `mpass init`, then `mpass import FILE`. That is a
 new account, with a new Secret Key. `mpass export --help` tells how to make a
 backup that keeps the same account.";
 
+const EDIT: &str = "\
+Without --generate, mpass asks about every part of the item. Enter alone keeps
+what is there. Passwords and hidden fields are asked for twice.
+
+With --generate, the present password is not kept. If the site asks for it before
+it takes a new one, copy it first: `mpass get ITEM --copy`. `mpass get --help` tells
+what the clipboard does with a copied password.";
+
 const CLIPBOARD: &str = "\
 With --copy, the clipboard is cleared after 30 seconds if it still holds the
 value, also if you have closed the terminal. What you copy after it is left
@@ -100,6 +108,9 @@ The value is marked as a password, so that clipboard managers do not keep it.
 Not all of them respect that. cliphist does from version 0.5.0 on, and only with
 wl-clipboard 2.3.0 or newer; with an older one of either, the value STAYS in its
 history. Remove it there, or do not use --copy.
+
+If a value holds control characters, mpass asks before it copies it: pasted into
+a terminal, it could run commands.
 
 Only the clipboard for Ctrl-V is used, not the selection that the middle mouse
 button pastes.";
@@ -162,7 +173,17 @@ pub enum Command {
         copy: bool,
     },
     /// Change an item
-    Edit(ItemArg),
+    #[command(after_help = EDIT)]
+    Edit {
+        #[command(flatten)]
+        item: ItemArg,
+        /// Only replace the password by a generated one, after asking
+        #[arg(long)]
+        generate: bool,
+        /// Copy the generated password, and clear the clipboard after 30 seconds
+        #[arg(long, requires = "generate")]
+        copy: bool,
+    },
     /// Delete an item, after asking
     Rm(ItemArg),
     /// Generate a password or passphrase, without storing it
