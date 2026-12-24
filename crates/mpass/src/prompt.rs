@@ -140,6 +140,16 @@ pub fn prompt_notes(label: &impl Piece) -> Result<Zeroizing<String>, CliError> {
     })
 }
 
+/// Runs `work`, which must not be cut short: until it is done, no key stops
+/// this program. What is typed meanwhile is neither shown nor kept.
+///
+/// # Errors
+/// Before `work` begins, [`CliError::NoTty`] without a terminal and
+/// [`CliError::Io`]; else what `work` returns.
+pub fn uninterrupted<T>(work: impl FnOnce() -> Result<T, CliError>) -> Result<T, CliError> {
+    with_tty(Echo::Off, |_, _| work())
+}
+
 /// Writes `text` to the terminal, wherever standard output goes.
 ///
 /// # Errors

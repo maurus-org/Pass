@@ -18,7 +18,7 @@ pub use aead::{Aad, aad, open, seal};
 pub use error::CryptoError;
 pub use identity::{AccountKeys, PublicIdentity, verify};
 pub use item::{ItemKey, open_content, open_item_key, seal_content, seal_item_key};
-pub use kdf::{DerivedKeys, KdfParams, Salt, derive};
+pub use kdf::{DerivedKeys, KdfParams, Salt, derive, derive_export_key};
 pub use secret::{Key32, SecretBytes};
 pub use secret_key::SecretKey;
 pub use vault_key::{

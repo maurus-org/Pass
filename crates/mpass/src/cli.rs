@@ -3,6 +3,8 @@
 //! No argument may ever take a secret: other users can read the arguments of a
 //! running program. A test in `tests/e2e.rs` lists every flag there is.
 
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand};
 
 use crate::commands::r#gen::{DEFAULT_LENGTH, DEFAULT_WORDS};
@@ -13,6 +15,36 @@ users of this machine while the command runs (in the process list). The id
 prefix that `mpass list` shows works in place of a title and gives nothing away.
 
 Everything else, passwords above all, is asked for on the terminal.";
+
+const PASSWD: &str = "\
+Your vaults, items, Secret Key and account keys stay the same; the keys are only
+locked again with the new password. So whoever has a copy of the data directory
+from before the change AND the old password can open that copy, and with the keys
+in it any later copy of your vault too. Delete old backups.
+
+If someone may already have both, a new master password does not help. Make a new
+vault with `mpass init` in another directory (set MPASS_DATA_DIR), add your items
+there, and change the passwords stored in them on every site: the old ones are
+known.";
+
+const EXPORT: &str = "\
+FILE must not exist yet. Only you can read it (mode 0600). It holds every item
+of every vault, but no deleted ones, and no Secret Key. If mpass is killed
+while it writes, an incomplete FILE can be left: delete it.
+
+An encrypted export is protected by its passphrase alone. `mpass gen --words 6`
+makes a good one. Do not use a master password for it, neither the present one,
+which is refused, nor an earlier or future one.
+
+This is not a backup you can restore: there is no command yet that reads an
+export back. To make a backup, copy the WHOLE data directory while mpass is not
+running, and restore it into an empty directory that only you can open (chmod
+700). If it is open to others, mpass refuses it and prints the command to run.
+The data directory is $MPASS_DATA_DIR if that is set, else
+$XDG_DATA_HOME/maurus-pass, else ~/.local/share/maurus-pass. A copy of only
+vault.db and secret-key can lack changes that are still in vault.db-wal, and
+restoring next to a vault.db-wal that was left there can apply the wrong ones.
+Such a copy holds your Secret Key, so only your master password protects it.";
 
 /// Maurus Pass, a password manager for the terminal
 #[derive(Debug, Parser)]
@@ -64,6 +96,23 @@ pub enum Command {
     Gen(GenArgs),
     /// Show the current one-time code of an item
     Totp(ItemArg),
+    /// Change the master password
+    #[command(after_help = PASSWD)]
+    Passwd,
+    /// Write all items to a file, encrypted or as plain text
+    #[command(after_help = EXPORT)]
+    Export(ExportArgs),
+}
+
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+pub struct ExportArgs {
+    /// Write FILE encrypted, with a passphrase of its own
+    #[arg(long, value_name = "FILE")]
+    pub encrypted: Option<PathBuf>,
+    /// Write FILE as JSON that anyone who gets it can read
+    #[arg(long, value_name = "FILE")]
+    pub plaintext: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

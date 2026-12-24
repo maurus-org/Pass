@@ -4,6 +4,7 @@
 pub mod datadir;
 pub mod encoding;
 pub mod error;
+pub mod export;
 pub mod generator;
 pub mod ids;
 pub mod model;
@@ -16,6 +17,7 @@ pub mod vault_log;
 pub use datadir::DataDir;
 pub use encoding::{decode_item, encode_item};
 pub use error::CoreError;
+pub use export::{decrypt_export, export_encrypted, export_plaintext};
 pub use generator::{CharsetOpts, generate_passphrase, generate_password};
 pub use ids::{AccountId, Id, ItemId, VaultId};
 pub use model::{CustomField, ItemKind, ItemV1, Level};

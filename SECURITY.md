@@ -77,6 +77,12 @@ does not provide these protections yet.
 - After a master password change, the old sealed account keys may persist in
   the database's write-ahead log or in freed disk blocks. They remain protected
   by the old password and the Secret Key.
+- `mpass passwd` seals the same account keys again; it does not replace them.
+  Whoever has an older copy of the data directory (which holds the Secret Key),
+  or old sealed keys left on the disk and the Secret Key, and also the old
+  password, can open later versions of the vault as well. Delete old backups. If
+  someone may have both, make a new vault in a new directory and change the
+  passwords stored in the old one.
 - The data directory checks look at owners and mode bits, not POSIX ACLs.
 - Someone able to edit the whole database can remove a vault completely (all its
   rows in every table) or restore an older copy of the file. The newest log head
@@ -90,8 +96,9 @@ does not provide these protections yet.
   Other known residues:
   - `hmac`/`hkdf` (no zeroize hooks in `hkdf`): the padded HMAC key block, the
     inner hash, and the HKDF-Expand `okm`/`prev` output blocks are left as
-    stack temporaries during `kdf::derive`. The returned PRK and the keyed
-    SHA-256 states are wiped (the `sha2` `zeroize` feature is enabled).
+    stack temporaries during `kdf::derive` and `kdf::derive_export_key`. The
+    returned PRK and the keyed SHA-256 states are wiped (the `sha2` `zeroize`
+    feature is enabled).
     `totp_now` leaves the same kind of residue: the padded HMAC key block (the
     TOTP seed, or its hash if the seed is longer than the block) and the HMAC
     output stay on the stack.
@@ -124,9 +131,20 @@ does not provide these protections yet.
   other. Whichever ends first restores the settings it found, so the echo can
   come back for about 0.2 seconds during the other's prompt, or stay off after
   both. Run one at a time per terminal.
-- A new master password needs 12 characters and is checked against a list of
-  29,951 common ones of that length. This does not measure strength: many weak
-  passwords are not on the list.
+- An encrypted export (`mpass export --encrypted`) holds every item and has no
+  Secret Key in its protection: whoever has the file can try passphrases, slowed
+  down only by Argon2id. The master password is refused as its passphrase. A
+  plaintext export (JSON) has no protection but its file mode, 0600. Deleting it
+  does not reliably erase it from the disk.
+- An export that fails, for example on a full disk, removes its file, and keys
+  such as Ctrl-C do not stop it while it writes. If the program is killed or the
+  power fails at that moment, a part of the file can be left.
+- An export wipes its buffers and all passwords, notes, TOTP secrets and field
+  values from memory. As in every other command, titles, user names, addresses
+  and the names of fields and vaults are not wiped.
+- A new master password or export passphrase needs 12 characters and is checked
+  against a list of 29,951 common ones of that length. This does not measure
+  strength: many weak passwords are not on the list.
 
 ## Local threat model (Phase 1)
 

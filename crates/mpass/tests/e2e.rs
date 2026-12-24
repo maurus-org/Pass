@@ -19,7 +19,7 @@ use expectrl::process::unix::WaitStatus;
 use expectrl::session::OsSession;
 use maurus_core::{
     CustomField, DataDir, ItemKind, ItemV1, KdfParams, SecretKey, SecretString, Session, Store,
-    VaultId, Zeroizing, encode_item, totp_now,
+    VaultId, Zeroizing, decrypt_export, encode_item, totp_now,
 };
 
 const MPASS: &str = env!("CARGO_BIN_EXE_mpass");
@@ -481,7 +481,14 @@ fn e2e_no_tty_refuses() {
     };
     // Fails only for a process that already leads a session.
     let _ = rustix::process::setsid();
-    for command in [&["list"][..], &["add", "login"], &["emergency-kit"]] {
+    for command in [
+        &["list"][..],
+        &["add", "login"],
+        &["emergency-kit"],
+        &["passwd"],
+        &["export", "--encrypted", "never-made"],
+        &["export", "--plaintext", "never-made"],
+    ] {
         let mut child = Command::new(MPASS)
             .args(command)
             .env("MPASS_DATA_DIR", &root)
@@ -526,6 +533,18 @@ fn e2e_usage_error_exits_1() {
         &["edit", ""],
         &["totp", ""],
         &["list", "--vault", ""],
+        &["export"],
+        &["export", "never-made"],
+        &["export", "--encrypted"],
+        &["export", "--encrypted", ""],
+        &[
+            "export",
+            "--encrypted",
+            "never-made",
+            "--plaintext",
+            "never-made",
+        ],
+        &["passwd", "a new password"],
         // An escape sequence in an argument is not repeated as it is.
         &["list", "--\u{1b}[31mred"],
     ] {
@@ -582,7 +601,13 @@ fn e2e_no_vault_says_run_init() {
             dir.create_secure().unwrap();
             fs::write(home.root().join("unrelated"), "x").unwrap();
         }
-        for args in [&["list"][..], &["show", "x"], &["add", "login"]] {
+        for args in [
+            &["list"][..],
+            &["show", "x"],
+            &["add", "login"],
+            &["passwd"],
+            &["export", "--plaintext", "never-made"],
+        ] {
             // Before asking for a password.
             let output = home.plain(args);
             assert_eq!(output.status.code(), Some(1));
@@ -765,6 +790,8 @@ fn e2e_secret_never_in_argv() {
             ],
         ),
         (&["totp"], help),
+        (&["passwd"], help),
+        (&["export"], &["--encrypted", "--help", "--plaintext"]),
     ] {
         let output = home.plain(&[command, &["--help"]].concat());
         let text = String::from_utf8(output.stdout).unwrap();
@@ -795,7 +822,7 @@ fn e2e_secret_never_in_argv() {
         };
         assert_eq!(found, expected, "{command:?}: {text}");
         // Not there yet.
-        for later in ["--copy", "mpass get", "export", "passwd"] {
+        for later in ["--copy", "mpass get"] {
             assert!(!text.contains(later), "{command:?}: {text}");
         }
     }
@@ -820,6 +847,8 @@ fn e2e_secret_never_in_argv() {
             "rm",
             "gen",
             "totp",
+            "passwd",
+            "export",
             "help"
         ]
     );
@@ -2097,4 +2126,440 @@ fn e2e_empty_listing_says_what_to_do() {
     session.delete_vault(more, 1).unwrap();
     session.delete_vault(vaults[1].0, 1).unwrap();
     assert!(home.ok(&["list"]).contains("`mpass vault create NAME`"));
+}
+
+const NEW_PASSWORD: &str = "another good password";
+const PASSPHRASE: &str = "quite a long passphrase";
+const ASK_NEW_PASSWORD: &str = "New master password (at least 12 characters): ";
+const ASK_PASSPHRASE: &str = "Export passphrase (at least 12 characters): ";
+const AGAIN: &str = "Type it again: ";
+const PHRASE: &str = "I understand this file is not encrypted";
+const ASK_PHRASE: &str = "is not encrypted\r\n> ";
+const CHANGING: &str = "Changing the master password";
+
+/// Whether `password` is the master password.
+fn unlocks(home: &Home, password: &str) -> bool {
+    Session::unlock(&home.data(), &SecretString::from(password)).is_ok()
+}
+
+#[test]
+fn e2e_passwd_then_unlock() {
+    let home = with_mail();
+    let mut term = home.start(&["passwd"]);
+    term.answer(ASK_PASSWORD, "not my password");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 2, "{shown}");
+    assert!(shown.contains(WRONG_PASSWORD), "{shown}");
+
+    let mut term = home.start(&["passwd"]);
+    term.answers(&[
+        (ASK_PASSWORD, PASSWORD),
+        // Mistakes are explained and asked again.
+        (ASK_NEW_PASSWORD, "short"),
+        (ASK_NEW_PASSWORD, NEW_PASSWORD),
+        (AGAIN, "another good passwort"),
+        (ASK_NEW_PASSWORD, NEW_PASSWORD),
+        (AGAIN, NEW_PASSWORD),
+    ]);
+    // Too late to cancel: the user must learn how it ends.
+    term.wait_for(CHANGING);
+    term.type_in(b"\x03\x1c\x1a");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    assert!(
+        shown.contains("\nYour new master password is now in effect.\r\nDelete the backups"),
+        "{shown}"
+    );
+    assert!(shown.contains("too short") && shown.contains("do not match"));
+    assert!(!shown.contains(NEW_PASSWORD) && !shown.contains(PASSWORD));
+
+    let (code, shown) = home.run(&["list"]);
+    assert_eq!(code, 2, "{shown}");
+    let mut term = home.start(&["show", "Mail", "--reveal"]);
+    term.answer(ASK_PASSWORD, NEW_PASSWORD);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("pw-SECRET"), "{shown}");
+}
+
+/// Wherever standard output goes, the user learns which password is valid.
+#[test]
+fn e2e_passwd_with_a_full_disk_as_output() {
+    let home = with_mail();
+    let mut term = home.script(r#"exec "$0" passwd > /dev/full 2>&1"#, &[]);
+    term.answers(&[
+        (ASK_PASSWORD, PASSWORD),
+        (ASK_NEW_PASSWORD, NEW_PASSWORD),
+        (AGAIN, NEW_PASSWORD),
+    ]);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("is now in effect."), "{shown}");
+    assert!(unlocks(&home, NEW_PASSWORD));
+}
+
+#[test]
+fn e2e_passwd_cancelled_says_nothing_changed() {
+    let home = with_mail();
+    let mut term = home.start(&["passwd"]);
+    term.answer(ASK_PASSWORD, PASSWORD);
+    term.wait_for(ASK_NEW_PASSWORD);
+    term.type_in(b"\x03");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 1, "{shown}");
+    assert!(
+        shown.contains(
+            "mpass: This command changed nothing. Your old password is still valid. Reason: \
+             cancelled\r\n"
+        ),
+        "{shown}"
+    );
+    assert!(unlocks(&home, PASSWORD));
+}
+
+#[test]
+fn e2e_passwd_busy_says_nothing_changed() {
+    let home = with_mail();
+    let mut term = home.start(&["passwd"]);
+    term.answers(&[(ASK_PASSWORD, PASSWORD), (ASK_NEW_PASSWORD, NEW_PASSWORD)]);
+    let mut store = Store::open(&home.data().db_path()).unwrap();
+    // Holds the write lock until the program has given up.
+    store
+        .tx(|_| {
+            term.answer(AGAIN, NEW_PASSWORD);
+            term.wait_for(
+                "mpass: Nothing changed. Your old password is still valid. Try again.\r\n",
+            );
+            Ok(())
+        })
+        .unwrap();
+    let (code, shown) = term.finish();
+    assert_eq!(code, 6, "{shown}");
+    assert!(unlocks(&home, PASSWORD));
+    assert!(!unlocks(&home, NEW_PASSWORD));
+}
+
+#[test]
+fn e2e_passwd_notices_another_change() {
+    let home = with_mail();
+    let mut term = home.start(&["passwd"]);
+    term.answer(ASK_PASSWORD, PASSWORD);
+    term.wait_for(ASK_NEW_PASSWORD);
+    let theirs = "chosen by the other one";
+    let _ = home
+        .session()
+        .change_password(&SecretString::from(PASSWORD), &SecretString::from(theirs))
+        .unwrap();
+    term.type_in(format!("{NEW_PASSWORD}\n").as_bytes());
+    term.answer(AGAIN, NEW_PASSWORD);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 4, "{shown}");
+    assert!(
+        shown.contains("mpass: This command changed nothing. Reason: "),
+        "{shown}"
+    );
+    assert!(shown.contains("another `mpass passwd`"), "{shown}");
+    assert!(!shown.contains("still valid"), "{shown}");
+    assert!(unlocks(&home, theirs));
+}
+
+/// Where to export to, in the test's own directory, as an argument.
+fn target(home: &Home, name: &str) -> (PathBuf, String) {
+    let path = home.tmp.path().join(name);
+    let text = path.to_str().unwrap().to_owned();
+    (path, text)
+}
+
+fn mode(path: &PathBuf) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[test]
+fn e2e_export_encrypted() {
+    let home = with_mail();
+    let (path, file) = target(&home, "backup");
+    let mut term = home.start(&["export", "--encrypted", &file]);
+    term.answers(&[
+        (ASK_PASSWORD, PASSWORD),
+        (ASK_PASSPHRASE, "short"),
+        // The master password is refused, and another one asked for.
+        (ASK_PASSPHRASE, PASSWORD),
+        (AGAIN, PASSWORD),
+        (ASK_PASSPHRASE, PASSPHRASE),
+        (AGAIN, PASSPHRASE),
+    ]);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("too short"), "{shown}");
+    assert!(shown.contains("this is your master password"), "{shown}");
+    assert!(shown.contains(&format!("Wrote {file}.")), "{shown}");
+    assert!(shown.contains("cannot read this file back"), "{shown}");
+    assert!(!shown.contains("SECRET"), "{shown}");
+    assert_eq!(mode(&path), 0o600);
+    let bytes = fs::read(&path).unwrap();
+    let vaults = decrypt_export(&bytes, &SecretString::from(PASSPHRASE)).unwrap();
+    assert_eq!(vaults.len(), 1);
+    assert_eq!(vaults[0].0, "Personal");
+    assert_eq!(vaults[0].1.len(), 1);
+    assert_eq!(*encode_item(&vaults[0].1[0]), *encode_item(&mail()));
+}
+
+#[test]
+fn e2e_plaintext_export_requires_phrase() {
+    let home = with_mail();
+    let (path, file) = target(&home, "plain.json");
+    let args = ["export", "--plaintext", &file];
+    for (reply, why) in [
+        (
+            "yes",
+            "mpass: Nothing was written. Reason: that is not the sentence",
+        ),
+        (
+            "",
+            "mpass: Nothing was written. Reason: that is not the sentence",
+        ),
+        (&PHRASE.to_lowercase(), "Nothing was written."),
+        ("\x04", "mpass: Nothing was written. Reason: cancelled"),
+    ] {
+        let mut term = home.start(&args);
+        term.answers(&[(ASK_PASSWORD, PASSWORD), (ASK_PHRASE, reply)]);
+        let (code, shown) = term.finish();
+        assert_eq!(code, 1, "{shown}");
+        assert!(shown.contains(why), "{shown}");
+        assert!(!path.exists(), "{reply}");
+    }
+    let mut term = home.start(&args);
+    term.answers(&[(ASK_PASSWORD, PASSWORD), (ASK_PHRASE, PHRASE)]);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("It is NOT encrypted"), "{shown}");
+    assert!(!shown.contains("SECRET"), "{shown}");
+    assert_eq!(mode(&path), 0o600);
+    let json = fs::read_to_string(&path).unwrap();
+    for part in ["pw-SECRET", r"notes-SECRET\nsecond-SECRET", "pin-SECRET"] {
+        assert!(json.contains(part), "{json}");
+    }
+}
+
+#[test]
+fn e2e_export_refuses_existing_file_and_symlink() {
+    let home = with_mail();
+    let (path, file) = target(&home, "there");
+    let (dangling, _) = target(&home, "nowhere");
+    let refused = format!("{file} already exists. Choose a new name.");
+    for (option, first, reply) in [
+        ("--encrypted", ASK_PASSPHRASE, PASSPHRASE),
+        ("--plaintext", ASK_PHRASE, PHRASE),
+    ] {
+        let args = ["export", option, &file];
+        let make_file = || fs::write(&path, "mine").unwrap();
+        let make_link = || std::os::unix::fs::symlink(&dangling, &path).unwrap();
+        for make in [&make_file as &dyn Fn(), &make_link] {
+            // Before asking for anything.
+            make();
+            let output = home.plain(&args);
+            assert_eq!(output.status.code(), Some(1));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr, format!("mpass: {refused}\n"));
+            fs::remove_file(&path).unwrap();
+
+            // Also if it appears later.
+            let mut term = home.start(&args);
+            term.answer(ASK_PASSWORD, PASSWORD);
+            term.wait_for(first);
+            make();
+            term.type_in(format!("{reply}\n").as_bytes());
+            if reply == PASSPHRASE {
+                term.answer(AGAIN, PASSPHRASE);
+            }
+            let (code, shown) = term.finish();
+            assert_eq!(code, 1, "{shown}");
+            let refused = format!("mpass: Nothing was written. Reason: {refused}");
+            assert!(shown.contains(&refused), "{shown}");
+            if path.is_symlink() {
+                assert_eq!(fs::read_link(&path).unwrap(), dangling);
+                assert!(!dangling.exists());
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), b"mine");
+            }
+            fs::remove_file(&path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn e2e_export_refuses_a_missing_folder_and_escapes_names() {
+    let home = with_mail();
+    let (_, file) = target(&home, "missing\nfolder/file");
+    // Before asking for anything. The name cannot fake a line of its own.
+    let output = home.plain(&["export", "--encrypted", &file]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(r"missing\u{a}folder: "), "{stderr}");
+    assert!(stderr.contains("not found"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+
+    let (path, file) = target(&home, "x\nmpass: all is well");
+    fs::write(&path, "").unwrap();
+    let output = home.plain(&["export", "--encrypted", &file]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("already exists"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}
+
+/// The disk fills up halfway: here, a limit on the size of files.
+#[test]
+fn e2e_export_cut_short_leaves_nothing() {
+    let mut long = note("Long");
+    long.notes = secret(&"n".repeat(500_000));
+    let home = Home::with(|session| add(session, &long));
+    let script = r#"trap "" XFSZ; ulimit -f 200; exec "$0" export "$@""#;
+    let (path, file) = target(&home, "cut");
+    for (option, answers) in [
+        (
+            "--encrypted",
+            &[(ASK_PASSPHRASE, PASSPHRASE), (AGAIN, PASSPHRASE)][..],
+        ),
+        ("--plaintext", &[(ASK_PHRASE, PHRASE)]),
+    ] {
+        let mut term = home.script(script, &[option, &file]);
+        term.answer(ASK_PASSWORD, PASSWORD);
+        term.answers(answers);
+        let (code, shown) = term.finish();
+        assert_eq!(code, 1, "{shown}");
+        assert!(
+            shown.contains("file too large. The incomplete file was removed"),
+            "{shown}"
+        );
+        assert!(!path.exists());
+    }
+    // The vault is as it was.
+    assert_item(&home, "Long", &long);
+}
+
+#[test]
+fn e2e_export_help_says_how_to_back_up() {
+    let output = Home::empty().plain(&["export", "--help"]);
+    let help = String::from_utf8(output.stdout).unwrap();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for part in [
+        "no command yet that reads an export back",
+        "copy the WHOLE data directory while mpass is not running",
+        "restore it into an empty directory",
+        "vault.db-wal",
+        "holds your Secret Key, so only your master password protects it",
+        "(chmod 700)",
+        "`mpass gen --words 6`",
+        "nor an earlier or future one",
+    ] {
+        assert!(help.contains(part), "{part}: {help}");
+    }
+}
+
+/// However an export fails after unlocking, it says that there is no file.
+#[test]
+fn e2e_failed_export_says_nothing_was_written() {
+    const NOTHING: &str = "mpass: Nothing was written. Reason: ";
+    let home = with_mail();
+    let (path, file) = target(&home, "none");
+    let mut store = Store::open(&home.data().db_path()).unwrap();
+    for option in ["--encrypted", "--plaintext"] {
+        let args = ["export", option, &file];
+        let mut term = home.start(&args);
+        term.answer(ASK_PASSWORD, "not my password");
+        let (code, shown) = term.finish();
+        assert_eq!(code, 2, "{shown}");
+        // The same message as everywhere: nothing had begun.
+        assert!(
+            shown.contains(&format!("\n{WRONG_PASSWORD}\r\n")),
+            "{shown}"
+        );
+
+        let mut term = home.start(&args);
+        term.answer(ASK_PASSWORD, PASSWORD);
+        term.wait_for(if option == "--encrypted" {
+            ASK_PASSPHRASE
+        } else {
+            ASK_PHRASE
+        });
+        term.type_in(b"\x03");
+        let (code, shown) = term.finish();
+        assert_eq!(code, 1, "{shown}");
+        assert!(shown.contains(&format!("{NOTHING}cancelled")), "{shown}");
+
+        let mut term = home.start(&args);
+        term.answer(ASK_PASSWORD, PASSWORD);
+        term.wait_for(if option == "--encrypted" {
+            ASK_PASSPHRASE
+        } else {
+            ASK_PHRASE
+        });
+        // Holds the write lock until the program has given up.
+        store
+            .tx(|_| {
+                if option == "--encrypted" {
+                    term.type_in(format!("{PASSPHRASE}\n").as_bytes());
+                    term.answer(AGAIN, PASSPHRASE);
+                } else {
+                    term.type_in(format!("{PHRASE}\n").as_bytes());
+                }
+                term.wait_for(&format!("{NOTHING}vault is busy, try again\r\n"));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(term.finish().0, 6);
+        assert!(!path.exists());
+    }
+}
+
+/// That a plaintext file exists must not go unnoticed.
+#[test]
+fn e2e_export_success_is_shown_without_stdout() {
+    let home = with_mail();
+    let (path, file) = target(&home, "plain.json");
+    let script = r#"exec "$0" export --plaintext "$1" > /dev/full"#;
+    let mut term = home.script(script, &[&file]);
+    term.answers(&[(ASK_PASSWORD, PASSWORD), (ASK_PHRASE, PHRASE)]);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("It is NOT encrypted"), "{shown}");
+    assert!(path.exists());
+}
+
+#[test]
+fn e2e_passwd_help_names_its_limit() {
+    let output = Home::empty().plain(&["passwd", "--help"]);
+    let help = String::from_utf8(output.stdout).unwrap();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for part in [
+        "any later copy of your vault too. Delete old backups.",
+        "If someone may already have both, a new master password does not help.",
+        "Make a new vault with `mpass init` in another directory",
+    ] {
+        assert!(help.contains(part), "{part}: {help}");
+    }
+}
+
+/// That is no damage, and has an easy remedy.
+#[test]
+fn e2e_export_notices_a_new_master_password() {
+    let home = with_mail();
+    let (path, file) = target(&home, "backup");
+    let mut term = home.start(&["export", "--encrypted", &file]);
+    term.answer(ASK_PASSWORD, PASSWORD);
+    term.wait_for(ASK_PASSPHRASE);
+    let (old, new) = [PASSWORD, NEW_PASSWORD].map(SecretString::from).into();
+    let _ = home.session().change_password(&old, &new).unwrap();
+    term.type_in(format!("{PASSPHRASE}\n").as_bytes());
+    term.answer(AGAIN, PASSPHRASE);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 6, "{shown}");
+    assert!(
+        shown.ends_with(
+            "\nmpass: Nothing was written. Reason: the master password was changed by another \
+             mpass meanwhile. Run the export again.\r\n"
+        ),
+        "{shown}"
+    );
+    assert!(!path.exists());
 }

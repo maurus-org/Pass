@@ -1,5 +1,7 @@
 //! Item operations: add, update, delete, get, list.
 
+use std::cmp::Ordering;
+
 use maurus_crypto::{ItemKey, open_content, open_item_key, seal_content, seal_item_key};
 
 use super::vaults::{all_vaults, load_live_vault};
@@ -239,6 +241,42 @@ impl Session {
             Ok(found)
         })
     }
+
+    /// The live vaults, by name, with all their live items, for an export.
+    /// Every vault is verified, deleted ones included, and all are read in one
+    /// transaction. Sorted by name and title.
+    ///
+    /// # Errors
+    /// [`CoreError::Integrity`] if any vault fails verification or any item
+    /// does not decrypt; [`CoreError::Busy`]; [`CoreError::Io`].
+    pub(crate) fn live_vaults(&mut self) -> Result<Vec<(String, Vec<ItemV1>)>, CoreError> {
+        let (store, cache, me) = self.parts();
+        store.tx(|tx| {
+            let mut vaults = all_vaults(tx, &me, cache)?;
+            vaults.retain(|vault| !vault.meta.deleted);
+            vaults.sort_by(|a, b| {
+                ignoring_case(&a.meta.name, &b.meta.name).then(a.id().cmp(&b.id()))
+            });
+            let mut found = Vec::with_capacity(vaults.len());
+            for vault in vaults {
+                // Already in order of their ids, which the sort keeps.
+                let mut items = vault
+                    .live_items()
+                    .map(|row| open_item(cache, &vault, row))
+                    .collect::<Result<Vec<_>, _>>()?;
+                items.sort_by(|a, b| ignoring_case(&a.title, &b.title));
+                found.push((vault.meta.name, items));
+            }
+            Ok(found)
+        })
+    }
+}
+
+/// Compares in lower case, without making copies.
+fn ignoring_case(a: &str, b: &str) -> Ordering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
 }
 
 /// The verified vault of item `id` and the item's row, if it is live.

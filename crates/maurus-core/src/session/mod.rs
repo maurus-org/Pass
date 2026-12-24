@@ -31,7 +31,7 @@
 mod account;
 mod items;
 mod meta;
-mod vaults;
+pub(crate) mod vaults;
 mod verify;
 
 use std::collections::BTreeMap;
@@ -43,7 +43,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub use account::PasswordChanged;
 pub use meta::check_vault_name;
 
-use crate::{AccountId, DataDir, ItemId, ItemV1, Store, VaultId};
+use crate::{AccountId, AccountRow, DataDir, ItemId, ItemV1, Store, VaultId};
 
 /// The largest encoded item ([`crate::encode_item`]) accepted, in bytes.
 /// Larger items are refused on write, and stored content larger than the
@@ -52,7 +52,7 @@ use crate::{AccountId, DataDir, ItemId, ItemV1, Store, VaultId};
 pub const MAX_ITEM_PLAINTEXT: usize = 1024 * 1024;
 
 /// XChaCha20-Poly1305 nonce and tag around every sealed value.
-const SEAL_OVERHEAD: usize = 24 + 16;
+pub(crate) const SEAL_OVERHEAD: usize = 24 + 16;
 /// The padded size of [`MAX_ITEM_PLAINTEXT`] bytes: `4 + 1 MiB` rounded up to
 /// the next multiple of 64 KiB (see `maurus_crypto` padding).
 const MAX_PADDED_ITEM: usize = MAX_ITEM_PLAINTEXT + 64 * 1024;
@@ -70,6 +70,8 @@ pub struct Session {
     /// The checked data directory (canonical root).
     dir: DataDir,
     account_id: AccountId,
+    /// The account as it was at unlock, or as this session last stored it.
+    account: AccountRow,
     keys: AccountKeys,
     public: PublicIdentity,
     /// SHA-256 of the Secret Key's display form read at unlock, to notice a

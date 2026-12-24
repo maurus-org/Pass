@@ -1,8 +1,10 @@
 //! The commands, and what several of them need.
 
+mod export;
 pub mod r#gen;
 mod init;
 mod item;
+mod passwd;
 mod totp;
 mod vault;
 
@@ -11,12 +13,12 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use maurus_core::{CoreError, DataDir, Session};
+use maurus_core::{CoreError, DataDir, SecretString, Session};
 
 use crate::cli::Command;
 use crate::error::CliError;
 use crate::prompt::{ANSWER_YES_OR_NO, print_to_tty, prompt_choice, prompt_secret};
-use crate::render::{Piece, join, safe};
+use crate::render::{Piece, join, safe, warn};
 
 /// Runs a command. `warnings` are those of `harden_process`.
 pub fn run(command: Command, warnings: &[&'static str]) -> Result<(), CliError> {
@@ -31,6 +33,8 @@ pub fn run(command: Command, warnings: &[&'static str]) -> Result<(), CliError> 
         Command::Rm(item) => item::rm(&item.item),
         Command::Gen(args) => r#gen::run(&args),
         Command::Totp(item) => totp::run(&item.item),
+        Command::Passwd => passwd::run(),
+        Command::Export(args) => export::run(&args),
     }
 }
 
@@ -92,18 +96,24 @@ fn exists(path: &Path) -> Result<bool, CliError> {
 
 /// Asks for the master password and opens the account.
 fn unlock() -> Result<Session, CliError> {
+    unlock_with_password().map(|(session, _)| session)
+}
+
+/// [`unlock`], and the password.
+fn unlock_with_password() -> Result<(Session, SecretString), CliError> {
     let mut dir = DataDir::resolve()?;
     if !has_vault(&mut dir)? {
         return Err(CliError::NoVault);
     }
     let password = again(|| prompt_secret(&"Master password: "))?;
-    Session::unlock(&dir, &password).map_err(|error| match error {
+    let session = Session::unlock(&dir, &password).map_err(|error| match error {
         // Only here is it a matter of the password.
         CoreError::Crypto => CliError::UnlockFailed,
         // It was there a moment ago.
         CoreError::NotFound => CliError::NoVault,
         error => error.into(),
-    })
+    })?;
+    Ok((session, password))
 }
 
 /// Asks again while an answer is not acceptable, saying why, so that a slip
@@ -128,6 +138,14 @@ fn not_empty(name: &str, message: &'static str) -> Result<(), CliError> {
 /// Writes a line to the terminal, as a part of the dialogue there.
 fn tell(parts: &[&dyn Piece]) -> Result<(), CliError> {
     print_to_tty(&join(&[&join(parts), &"\n"]))
+}
+
+/// [`tell`], for what must reach the user: if there is no terminal any more, on
+/// standard error. Never on standard output, which may lead elsewhere.
+fn tell_or_warn(parts: &[&dyn Piece]) {
+    if tell(parts).is_err() {
+        warn(parts);
+    }
 }
 
 /// Asks a question with a default for Enter alone, but not for Ctrl-D. `question` ends in

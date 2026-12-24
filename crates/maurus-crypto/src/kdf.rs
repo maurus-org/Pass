@@ -2,7 +2,8 @@
 //!
 //! `ikm = Argon2id(NFC(password), salt, params)`, then
 //! `prk = HKDF-Extract(SHA-256, salt = secret_key, ikm)`, and the two keys are
-//! expanded from `prk` with distinct labels.
+//! expanded from `prk` with distinct labels. The key of an export file is made
+//! the same way from its passphrase, without a Secret Key.
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::aead::common::getrandom;
@@ -17,6 +18,7 @@ use crate::{CryptoError, Key32, SecretKey};
 /// HKDF-Expand labels. Changing one changes every derived key.
 const KEK_INFO: &[u8] = b"maurus/kek/v1";
 const AUTH_INFO: &[u8] = b"maurus/auth/v1";
+const EXPORT_INFO: &[u8] = b"maurus/export-key/v1";
 
 /// Argon2id cost parameters. They are stored with the account, so they are
 /// untrusted on read: [`KdfParams::validate`] enforces a floor and a ceiling.
@@ -134,6 +136,52 @@ pub fn derive(
     sk: &SecretKey,
     params: &KdfParams,
 ) -> Result<DerivedKeys, CryptoError> {
+    let mut kek = Key32::zeroed();
+    let mut auth_key = Key32::zeroed();
+    derive_into(
+        password,
+        salt,
+        params,
+        Some(sk.expose()),
+        &mut [(KEK_INFO, &mut kek), (AUTH_INFO, &mut auth_key)],
+    )?;
+    Ok(DerivedKeys { kek, auth_key })
+}
+
+/// Derives the key that seals an export file from its passphrase.
+///
+/// As [`derive()`], but without a Secret Key, so that the file can be opened on
+/// any device: `HKDF-Extract` has no salt, and the label is the export's own.
+/// The passphrase alone protects the file.
+///
+/// # Errors
+/// As [`derive()`].
+pub fn derive_export_key(
+    passphrase: &SecretString,
+    salt: &Salt,
+    params: &KdfParams,
+) -> Result<Key32, CryptoError> {
+    let mut key = Key32::zeroed();
+    derive_into(
+        passphrase,
+        salt,
+        params,
+        None,
+        &mut [(EXPORT_INFO, &mut key)],
+    )?;
+    Ok(key)
+}
+
+/// The derivation behind every key made from a password: checks `params`,
+/// normalises, runs Argon2id and HKDF-Extract with `hkdf_salt`, and expands
+/// one key per label straight into its place.
+fn derive_into(
+    password: &SecretString,
+    salt: &Salt,
+    params: &KdfParams,
+    hkdf_salt: Option<&[u8]>,
+    keys: &mut [(&[u8], &mut Key32)],
+) -> Result<(), CryptoError> {
     // Untrusted parameters are checked before any allocation or hashing.
     params.validate()?;
 
@@ -142,18 +190,16 @@ pub fn derive(
     argon2id(password.as_bytes(), salt, params, &mut ikm)?;
     drop(password);
 
-    let (mut prk, hkdf) = Hkdf::<Sha256>::extract(Some(sk.expose()), &ikm[..]);
+    let (mut prk, hkdf) = Hkdf::<Sha256>::extract(hkdf_salt, &ikm[..]);
     prk.as_mut_slice().zeroize();
     drop(ikm);
 
-    let mut kek = Key32::zeroed();
-    let mut auth_key = Key32::zeroed();
-    // Expanding 32 bytes from SHA-256 cannot exceed the 255-block limit.
-    hkdf.expand(KEK_INFO, kek.expose_mut())
-        .expect("32-byte HKDF-Expand never fails");
-    hkdf.expand(AUTH_INFO, auth_key.expose_mut())
-        .expect("32-byte HKDF-Expand never fails");
-    Ok(DerivedKeys { kek, auth_key })
+    for (info, key) in keys {
+        // Expanding 32 bytes from SHA-256 cannot exceed the 255-block limit.
+        hkdf.expand(info, key.expose_mut())
+            .expect("32-byte HKDF-Expand never fails");
+    }
+    Ok(())
 }
 
 /// Unicode NFC normalisation, so the same password typed on different systems
@@ -423,5 +469,63 @@ mod tests {
             hex(k.auth_key.expose()),
             "14127ca04d524f1fa83a091444eaebf3b70ccd17ec1f685577f9bdf824be3737"
         );
+    }
+
+    fn export_key(passphrase: &str, salt: [u8; 16]) -> Key32 {
+        derive_export_key(&pw(passphrase), &Salt(salt), &KdfParams::MINIMUM).unwrap()
+    }
+
+    #[test]
+    fn derive_export_key_test_vector() {
+        // Produced independently by tools/vectors/export.py.
+        assert_eq!(
+            hex(export_key("correct horse", [1; 16]).expose()),
+            "1b72558c884009b9a433bcf6598ccf189758d6ec5e488639b640d727dafe5943"
+        );
+    }
+
+    #[test]
+    fn derive_export_key_test_vector_multilane_nfc() {
+        // Produced independently by tools/vectors/export.py. Input as in
+        // `derive_test_vector_multilane_nfc`.
+        let params = KdfParams {
+            m_kib: 65536 + 8192,
+            t: 4,
+            p: 4,
+        };
+        let key = derive_export_key(&pw("cafe\u{0301}"), &Salt([3; 16]), &params).unwrap();
+        assert_eq!(
+            hex(key.expose()),
+            "dbbe606d8087ac5e591bb7fbc1c5791b81b1596715555e351c1a98d22ea5ded7"
+        );
+    }
+
+    #[test]
+    fn export_key_differs_from_the_account_keys() {
+        // HKDF treats no salt as 32 zero bytes, and a shorter salt is padded
+        // with zeros: with an all-zero Secret Key only the labels differ.
+        let account = keys("hunter2", [3; 16], [0; 16]);
+        let export = export_key("hunter2", [3; 16]);
+        assert_ne!(export.expose(), account.kek.expose());
+        assert_ne!(export.expose(), account.auth_key.expose());
+    }
+
+    #[test]
+    fn derive_export_key_rejects_invalid_params_before_work() {
+        for bad in [
+            KdfParams {
+                m_kib: u32::MAX,
+                t: 3,
+                p: 1,
+            },
+            KdfParams {
+                m_kib: 8,
+                t: 1,
+                p: 1,
+            },
+        ] {
+            let r = derive_export_key(&pw("x"), &Salt([0; 16]), &bad);
+            assert_eq!(r.err(), Some(CryptoError::InvalidParams));
+        }
     }
 }

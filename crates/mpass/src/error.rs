@@ -42,6 +42,9 @@ pub enum CliError {
     /// Reading or writing failed. Only the text of an
     /// [`std::io::ErrorKind`] or a path may go in here.
     Io(String),
+    /// An error in the words of the command it stopped, not escaped, and what
+    /// it was, for the exit status.
+    Told(String, Box<CliError>),
     /// Any other error of the core.
     Core(CoreError),
 }
@@ -63,6 +66,7 @@ impl CliError {
             Self::Conflict(_) => 6,
             Self::NoSecretKey(_) => 7,
             Self::NoTty => 8,
+            Self::Told(_, error) => error.exit_code(),
             Self::Core(error) => match error {
                 CoreError::Io(_)
                 | CoreError::InvalidInput(_)
@@ -115,7 +119,7 @@ impl fmt::Display for CliError {
             Self::Ambiguous(_) => {
                 f.write_str("more than one match: use one of these id prefixes instead")
             }
-            Self::NoMatch(text) | Self::Conflict(text) => f.write_str(text),
+            Self::NoMatch(text) | Self::Conflict(text) | Self::Told(text, _) => f.write_str(text),
             Self::NoSecretKey(path) => write!(
                 f,
                 "{path} is missing, and without it this vault cannot be unlocked. Restore the \
@@ -168,6 +172,7 @@ mod tests {
             (core(CoreError::Changed), 6),
             (core(CoreError::UnsupportedVersion), 1),
             (CliError::NoTty, 8),
+            (CliError::Told("x".into(), Box::new(CliError::NoTty)), 8),
         ] {
             assert_eq!(error.exit_code(), code, "{error:?}");
         }

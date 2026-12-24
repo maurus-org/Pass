@@ -22,7 +22,7 @@ pub enum CoreError {
     NotFound,
     /// More than one item matched: these.
     Ambiguous(Vec<ItemSummary>),
-    /// The item or vault was changed since the caller read it. Nothing was
+    /// The item, vault or account was changed since it was read. Nothing was
     /// written.
     Changed,
     /// The store is in use by someone else.

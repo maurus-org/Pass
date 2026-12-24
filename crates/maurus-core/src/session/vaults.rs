@@ -235,8 +235,24 @@ pub(super) fn all_vaults(
     require_vault_rows(tx)?;
     tx.list_vaults()?
         .into_iter()
-        .map(|row| load_vault(tx, me, cache, row.id))
+        .map(|row| {
+            #[cfg(test)]
+            BEFORE_EACH_VAULT.with_borrow_mut(|hook| {
+                if let Some(hook) = hook {
+                    hook();
+                }
+            });
+            load_vault(tx, me, cache, row.id)
+        })
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in [`all_vaults`] before each vault is read, as another process
+    /// might.
+    pub(crate) static BEFORE_EACH_VAULT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::default();
 }
 
 /// A verified vault that is not deleted.

@@ -25,6 +25,8 @@ const TEMP_PREFIX: &str = "vault.db.init-";
 const SIDE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// The longest `secret-key` file read. The display form is 36 characters.
 const MAX_SECRET_KEY_FILE: u64 = 128;
+const KDF_OUT_OF_RANGE: CoreError =
+    CoreError::Integrity("stored key derivation parameters are out of range");
 
 /// Steps of `init`; tests inject a failure after each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +180,7 @@ impl Session {
         let session = Session {
             dir,
             account_id,
+            account,
             keys,
             public,
             secret_key_hash: hash_secret_key(&secret_key),
@@ -224,15 +227,14 @@ impl Session {
         let mut dir = dir.clone();
         dir.check_permissions()?;
         let (store, account) = open_database(&dir.db_path())?;
-        account.kdf.validate().map_err(|_| {
-            CoreError::Integrity("stored key derivation parameters are out of range")
-        })?;
+        account.kdf.validate().map_err(|_| KDF_OUT_OF_RANGE)?;
         let secret_key = read_secret_key(&dir.secret_key_path())?;
         let keys = open_account(&account, password, &secret_key)?;
         let public = keys.public();
         Ok(Session {
             dir,
             account_id: account.id,
+            account,
             keys,
             public,
             secret_key_hash: hash_secret_key(&secret_key),
@@ -292,12 +294,7 @@ impl Session {
             return Err(CoreError::InvalidInput("the master password is empty"));
         }
         let secret_key = self.secret_key()?;
-        // It was there at unlock, so a missing one is a change as well.
-        let account = self
-            .store
-            .tx(|tx| tx.get_account())?
-            .filter(|account| account.id == self.account_id)
-            .ok_or(CoreError::Integrity("the account changed since unlock"))?;
+        let account = self.current_account()?;
         let checked = open_account(&account, old, &secret_key)?;
         if checked.public() != self.public {
             return Err(CoreError::Crypto);
@@ -326,10 +323,61 @@ impl Session {
             }
             tx.put_account(&updated)
         })?;
+        self.account = updated;
         Ok(PasswordChanged {
             wal_truncated: self.truncate_wal(),
         })
     }
+
+    /// Whether `password` is the master password in effect, as the account is
+    /// stored now, not as it was at unlock.
+    ///
+    /// # Errors
+    /// If that cannot be told: [`CoreError::Changed`] if the account was
+    /// changed since unlock, as by a password change elsewhere, and `password`
+    /// does not open it; [`CoreError::Integrity`] if it was changed in a way
+    /// that no password change does, or the Secret Key file was replaced;
+    /// [`CoreError::Crypto`] if that file cannot be read;
+    /// [`CoreError::OutOfMemory`]; [`CoreError::Busy`]; [`CoreError::Io`].
+    pub(crate) fn is_master_password(
+        &mut self,
+        password: &SecretString,
+    ) -> Result<bool, CoreError> {
+        let secret_key = self.secret_key()?;
+        let account = self.current_account()?;
+        // Else every password would seem to be wrong.
+        account.kdf.validate().map_err(|_| KDF_OUT_OF_RANGE)?;
+        if !could_follow(&account, &self.account) {
+            return Err(CoreError::Integrity("the account was replaced or damaged"));
+        }
+        match open_account(&account, password, &secret_key) {
+            Ok(_) => Ok(true),
+            Err(CoreError::Crypto) if account == self.account => Ok(false),
+            // Damage to the salt or the sealed keys looks the same without the
+            // new password. The next unlock would notice it.
+            Err(CoreError::Crypto) => Err(CoreError::Changed),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// This session's account as it is stored now.
+    fn current_account(&mut self) -> Result<AccountRow, CoreError> {
+        // It was there at unlock, so a missing one is a change as well.
+        self.store
+            .tx(|tx| tx.get_account())?
+            .filter(|account| account.id == self.account_id)
+            .ok_or(CoreError::Integrity("the account changed since unlock"))
+    }
+}
+
+/// Whether password changes can have made `new` out of `old`: they keep the
+/// account and its public keys, and never lower a key derivation parameter.
+fn could_follow(new: &AccountRow, old: &AccountRow) -> bool {
+    new.id == old.id
+        && new.x25519_pub == old.x25519_pub
+        && new.ed25519_pub == old.ed25519_pub
+        && new.sealed_keys.len() == old.sealed_keys.len()
+        && new.kdf.raised_to(&old.kdf) == new.kdf
 }
 
 /// Opens an existing database and reads its account.

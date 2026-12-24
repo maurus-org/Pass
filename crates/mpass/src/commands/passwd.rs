@@ -1,0 +1,139 @@
+//! `passwd`: change the master password. However it ends, the user is told
+//! which password is valid.
+
+use maurus_core::{CoreError, PasswordChanged};
+
+use super::{again, tell, tell_or_warn, unlock_with_password};
+use crate::error::CliError;
+use crate::prompt::{prompt_new_password, uninterrupted};
+use crate::render::Piece;
+
+pub fn run() -> Result<(), CliError> {
+    let (mut session, old) = unlock_with_password()?;
+    let new = again(|| prompt_new_password(&"New master password (at least 12 characters): "))
+        .map_err(unchanged)?;
+    // Ctrl-C now would leave the user without an answer.
+    let changed = uninterrupted(|| {
+        // For the case that the program is killed, or the power fails.
+        tell(&[
+            &"Changing the master password. Keep the old one until this says that the new one is \
+              in effect.",
+        ])?;
+        let changed = session.change_password(&old, &new);
+        if let Ok(changed) = &changed {
+            tell_or_warn(&in_effect(changed));
+        }
+        Ok(changed)
+    });
+    match changed {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(failed(error)),
+        // The change was not begun.
+        Err(error) => Err(unchanged(error)),
+    }
+}
+
+fn in_effect(changed: &PasswordChanged) -> Vec<&'static dyn Piece> {
+    let mut parts: Vec<&dyn Piece> = vec![&"Your new master password is now in effect."];
+    if !changed.wal_truncated {
+        parts.push(
+            &"\nAnother program was using the vault, so your keys may remain on this disk, locked \
+              with the old password, until the next change to the vault.",
+        );
+    }
+    // The account keys stay the same: they are only sealed again.
+    parts.push(
+        &"\nDelete the backups you made before. Whoever has one and your old password can open \
+          not only that backup, but any later copy of your vault too. See `mpass passwd --help`.",
+    );
+    parts
+}
+
+/// An error of `Session::change_password`.
+fn failed(error: CoreError) -> CliError {
+    let text = match &error {
+        CoreError::Io(cause) => format!(
+            "The disk failed during the change. Keep BOTH passwords and check which one unlocks. \
+             ({cause})"
+        ),
+        CoreError::Busy => {
+            "Nothing changed. Your old password is still valid. Try again.".to_owned()
+        }
+        // Not that the vault is damaged, as elsewhere: more likely the account
+        // is just no longer the one that was unlocked.
+        CoreError::Integrity(_) | CoreError::Crypto => format!(
+            "This command changed nothing. Reason: {error}. The account may have been changed \
+             elsewhere since you typed your password, for example by another `mpass passwd`. Check \
+             which password unlocks."
+        ),
+        _ => return unchanged(error.into()),
+    };
+    CliError::Told(text, Box::new(error.into()))
+}
+
+/// Any error that came before the change, or does not depend on the account.
+fn unchanged(error: CliError) -> CliError {
+    let text =
+        format!("This command changed nothing. Your old password is still valid. Reason: {error}");
+    CliError::Told(text, Box::new(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::join;
+
+    #[test]
+    fn success_tells_what_the_old_password_still_opens() {
+        let text = |wal_truncated| {
+            let changed = PasswordChanged { wal_truncated };
+            join(&in_effect(&changed)).text().to_owned()
+        };
+        for text in [text(true), text(false)] {
+            assert!(text.starts_with("Your new master password is now in effect.\n"));
+            assert!(text.contains("Delete the backups you made before."));
+            assert!(text.contains("any later copy of your vault too"));
+        }
+        assert!(!text(true).contains("remain on this disk"));
+        assert!(text(false).contains("remain on this disk"));
+    }
+
+    #[test]
+    fn every_failure_says_which_password_is_valid() {
+        for (error, start, code) in [
+            (
+                CoreError::Io("vault.db: other error".into()),
+                "The disk failed during the change. Keep BOTH passwords and check which one \
+                 unlocks. (vault.db: other error)",
+                1,
+            ),
+            (
+                CoreError::Busy,
+                "Nothing changed. Your old password is still valid. Try again.",
+                6,
+            ),
+            (
+                CoreError::OutOfMemory,
+                "This command changed nothing. Your old password is still valid. Reason: not \
+                 enough memory",
+                1,
+            ),
+            (
+                CoreError::Integrity("x"),
+                "This command changed nothing. Reason: integrity check failed: x. The account \
+                 may have been changed elsewhere",
+                4,
+            ),
+            (
+                CoreError::Crypto,
+                "This command changed nothing. Reason: decryption or verification failed. The \
+                 account may have been changed elsewhere",
+                4,
+            ),
+        ] {
+            let error = failed(error);
+            assert!(error.to_string().starts_with(start), "{error}");
+            assert_eq!(error.exit_code(), code, "{error}");
+        }
+    }
+}
