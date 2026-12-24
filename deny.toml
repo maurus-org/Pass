@@ -2,6 +2,9 @@
 
 [graph]
 all-features = true
+# What the program is built for. `arboard` also names crates for Windows and
+# macOS, which are never compiled here.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [advisories]
 yanked = "deny"

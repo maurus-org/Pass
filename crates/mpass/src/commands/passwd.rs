@@ -60,8 +60,9 @@ fn failed(error: CoreError) -> CliError {
         CoreError::Busy => {
             "Nothing changed. Your old password is still valid. Try again.".to_owned()
         }
-        CoreError::Changed => "This command changed nothing. The master password was changed by \
-                               another mpass meanwhile. Check which password unlocks."
+        CoreError::Changed => "This command changed nothing. The account was changed meanwhile, \
+                               most likely by another `mpass passwd`. Check which password \
+                               unlocks."
             .to_owned(),
         // Not that the vault is damaged, as elsewhere: perhaps the account or
         // the Secret Key file is just no longer the one that was unlocked.
@@ -117,8 +118,8 @@ mod tests {
             ),
             (
                 CoreError::Changed,
-                "This command changed nothing. The master password was changed by another mpass \
-                 meanwhile. Check which password unlocks.",
+                "This command changed nothing. The account was changed meanwhile, most likely by \
+                 another `mpass passwd`. Check which password unlocks.",
                 6,
             ),
             (

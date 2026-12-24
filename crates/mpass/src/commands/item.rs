@@ -172,13 +172,14 @@ pub fn show(query: &str, reveal: bool) -> Result<(), CliError> {
             totp,
         } => {
             if !password.is_empty() {
-                show_secret(&"Password:  ", password, reveal)?;
+                let to_copy = "mpass get ITEM --copy";
+                show_secret(&"Password:  ", password, reveal, Some(to_copy))?;
             }
             for url in urls {
                 print(&[&"Address:   ", &safe(url)])?;
             }
             if let Some(secret) = totp {
-                show_secret(&"TOTP:      ", secret, reveal)?;
+                show_secret(&"TOTP:      ", secret, reveal, None)?;
             }
         }
         ItemKind::Note => {}
@@ -191,7 +192,8 @@ pub fn show(query: &str, reveal: bool) -> Result<(), CliError> {
     {
         let label = join(&[&"Field ", &quoted(name), &": "]);
         if *hidden {
-            show_secret(&label, value, reveal)?;
+            let to_copy = "mpass get ITEM FIELD --copy";
+            show_secret(&label, value, reveal, Some(to_copy))?;
         } else {
             print(&[&label, &safe(value)])?;
         }
@@ -214,15 +216,168 @@ pub fn show(query: &str, reveal: bool) -> Result<(), CliError> {
 const INEXACT: &str = "(What follows is not the exact value: it holds characters that cannot be \
                        shown, written here as \\u{..})";
 
-fn show_secret(label: &dyn Piece, value: &str, reveal: bool) -> Result<(), CliError> {
+/// `to_copy` is how to get the exact value instead, if there is a way.
+fn show_secret(
+    label: &dyn Piece,
+    value: &str,
+    reveal: bool,
+    to_copy: Option<&'static str>,
+) -> Result<(), CliError> {
     if !reveal {
         return print(&[label, &MASK]);
     }
     let text = safe(value);
     if !text.is_exact() {
         print(&[&INEXACT])?;
+        if let Some(command) = to_copy {
+            print(&[&"(To copy the exact value: `", &command, &"`)"])?;
+        }
     }
     print(&[label, &text])
+}
+
+/// Copies one value of an item. Prints nothing secret, whatever happens.
+pub fn get(query: &str, field: Option<&str>, copy: bool) -> Result<(), CliError> {
+    not_empty(query, NO_ITEM_NAME)?;
+    not_empty(
+        field.unwrap_or(PASSWORD),
+        "the field is empty: leave it out for the password",
+    )?;
+    if !copy {
+        return Err(CliError::Usage(
+            "`mpass get` does not print secrets: add --copy to copy the value, or use `mpass \
+             show ITEM --reveal` to see it"
+                .to_owned(),
+        ));
+    }
+    let mut session = unlock()?;
+    let Found { stored, label, .. } = find(&mut session, query)?;
+    // Its keys are not needed any more.
+    drop(session);
+    let of = |what: &dyn Piece| join(&[&"the ", what, &" of ", &label.line()]);
+    let (value, what) = match pick(&stored.item, field.unwrap_or(PASSWORD), &label)? {
+        Part::Password(value) => (value.clone(), of(&"password")),
+        Part::Username(value) => (Zeroizing::new(value.to_owned()), of(&"username")),
+        Part::Urls([url]) => (Zeroizing::new(url.clone()), of(&"web address")),
+        Part::Urls(urls) => {
+            let count = safe(&urls.len().to_string());
+            let what = join(&[&"first of the ", &count, &" web addresses"]);
+            (Zeroizing::new(urls[0].clone()), of(&what))
+        }
+        Part::Totp(secret) => return totp::copy_code(secret, &label),
+        Part::Field(field) => {
+            let what = join(&[&"field ", &short_quoted(&field.name)]);
+            (field.value.clone(), of(&what))
+        }
+    };
+    super::copy(&value, &what, "`mpass show ITEM --reveal`")
+}
+
+/// The name of the field that `get` copies if none is given.
+const PASSWORD: &str = "password";
+
+/// Something of an item that `get` can copy.
+enum Part<'a> {
+    Password(&'a Zeroizing<String>),
+    Username(&'a str),
+    /// At least one.
+    Urls(&'a [String]),
+    Totp(&'a str),
+    Field(&'a CustomField),
+}
+
+impl Part<'_> {
+    /// What the user calls it.
+    fn name(&self) -> &str {
+        match self {
+            Self::Password(_) => PASSWORD,
+            Self::Username(_) => "username",
+            Self::Urls(_) => "url",
+            Self::Totp(_) => "totp",
+            Self::Field(field) => &field.name,
+        }
+    }
+
+    fn is_field(&self) -> bool {
+        matches!(self, Self::Field(_))
+    }
+}
+
+/// What there is to copy: the parts of a login that have a value, and the
+/// custom fields.
+fn parts(item: &ItemV1) -> Vec<Part<'_>> {
+    let mut parts = Vec::new();
+    if let ItemKind::Login {
+        username,
+        password,
+        urls,
+        totp,
+    } = &item.kind
+    {
+        if !password.is_empty() {
+            parts.push(Part::Password(password));
+        }
+        if !username.is_empty() {
+            parts.push(Part::Username(username));
+        }
+        if !urls.is_empty() {
+            parts.push(Part::Urls(urls));
+        }
+        if let Some(secret) = totp {
+            parts.push(Part::Totp(secret));
+        }
+    }
+    parts.extend(item.fields.iter().map(Part::Field));
+    parts
+}
+
+/// The part called `name`. As it is written, if there is one: the login's own
+/// before a custom field. Else in any case, if that names only one.
+fn pick<'a>(item: &'a ItemV1, name: &str, label: &Label) -> Result<Part<'a>, CliError> {
+    let of = label.line();
+    let of = of.text();
+    let (mut found, others): (Vec<_>, Vec<_>) = parts(item)
+        .into_iter()
+        .partition(|part| part.name() == name);
+    if found.first().is_some_and(|part| !part.is_field()) {
+        found.truncate(1);
+    }
+    if found.is_empty() {
+        let same = |part: &Part<'_>| part.name().to_lowercase() == name.to_lowercase();
+        let others = others.into_iter().filter(same);
+        found = others.collect();
+    }
+    if found.len() > 1 {
+        let text = format!(
+            "{of} has more than one field of that name. `mpass show ITEM --reveal` shows them."
+        );
+        return Err(CliError::Told(text, Box::new(CliError::Ambiguous(vec![]))));
+    }
+    match found.pop() {
+        Some(Part::Field(field)) if field.value.is_empty() => {
+            Err(CliError::NoMatch(format!("that field of {of} is empty")))
+        }
+        Some(part) => Ok(part),
+        None => {
+            let names: Vec<String> = parts(item)
+                .iter()
+                .map(|part| match part {
+                    Part::Field(field) => short_quoted(&field.name).text().to_owned(),
+                    part => part.name().to_owned(),
+                })
+                .collect();
+            let what = if name == PASSWORD {
+                "password"
+            } else {
+                "field of that name"
+            };
+            Err(CliError::NoMatch(if names.is_empty() {
+                format!("{of} has nothing that `mpass get` could copy")
+            } else {
+                format!("{of} has no {what}. It has: {}", names.join(", "))
+            }))
+        }
+    }
 }
 
 /// Changes an item. In every question, Enter alone keeps what is there and `-`
@@ -755,6 +910,130 @@ mod tests {
     use maurus_core::Id;
 
     use super::*;
+
+    fn item(password: &str, urls: &[&str], fields: &[(&str, &str)]) -> ItemV1 {
+        let own = |text: &str| text.to_owned();
+        ItemV1 {
+            title: own("Mail"),
+            kind: ItemKind::Login {
+                username: own("alice"),
+                password: Zeroizing::new(own(password)),
+                urls: urls.iter().map(|url| own(url)).collect(),
+                totp: Some(Zeroizing::new(own("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"))),
+            },
+            notes: Zeroizing::default(),
+            fields: fields
+                .iter()
+                .map(|(name, value)| CustomField {
+                    name: own(name),
+                    value: Zeroizing::new(own(value)),
+                    hidden: true,
+                })
+                .collect(),
+        }
+    }
+
+    /// The value of the part, `<kind> <value>`, or the exit code and message.
+    fn picked(item: &ItemV1, name: &str) -> Result<String, (i32, String)> {
+        let label = label(Id([0xab; 16]), item, None);
+        match pick(item, name, &label) {
+            Ok(Part::Password(value)) => Ok(format!("password {}", **value)),
+            Ok(Part::Username(value)) => Ok(format!("username {value}")),
+            Ok(Part::Urls(urls)) => Ok(format!("urls {}", urls.join(" "))),
+            Ok(Part::Totp(_)) => Ok("totp".to_owned()),
+            Ok(Part::Field(field)) => Ok(format!("field {}", *field.value)),
+            Err(error) => Err((error.exit_code(), error.to_string())),
+        }
+    }
+
+    #[test]
+    fn get_picks_the_part_that_is_named() {
+        let mail = item(
+            "pw",
+            &["https://a", "https://b"],
+            &[("pin", "1"), ("Username", "2"), ("password", "3")],
+        );
+        for (name, value) in [
+            ("password", "password pw"),
+            ("username", "username alice"),
+            ("url", "urls https://a https://b"),
+            ("totp", "totp"),
+            ("TOTP", "totp"),
+            ("pin", "field 1"),
+            ("PIN", "field 1"),
+            // Exactly as it is written.
+            ("Username", "field 2"),
+        ] {
+            assert_eq!(picked(&mail, name).as_deref(), Ok(value), "{name}");
+        }
+        // Either could be meant.
+        assert_eq!(picked(&mail, "USERNAME").unwrap_err().0, 5);
+
+        // Without a value of its own, only the custom field can be meant.
+        let no_password = item("", &[], &[("password", "3")]);
+        assert_eq!(picked(&no_password, "password").as_deref(), Ok("field 3"));
+        let (code, text) = picked(&no_password, "url").unwrap_err();
+        assert_eq!(code, 5);
+        assert!(
+            text.ends_with("has no field of that name. It has: username, totp, “password”"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn get_refuses_what_is_ambiguous_empty_or_missing() {
+        let mail = item(
+            "",
+            &[],
+            &[
+                ("pin", "1-SECRET"),
+                ("pin", "2-SECRET"),
+                ("Pin", "3-SECRET"),
+                ("no", ""),
+            ],
+        );
+        assert_eq!(picked(&mail, "Pin").as_deref(), Ok("field 3-SECRET"));
+        for (name, why) in [
+            ("pin", "more than one field of that name"),
+            ("PIN", "more than one field of that name"),
+            ("no", "is empty"),
+            ("password", "has no password."),
+            ("none", "has no field of that name."),
+        ] {
+            let (code, text) = picked(&mail, name).unwrap_err();
+            assert_eq!(code, 5, "{name}");
+            assert!(text.contains(why), "{name}: {text}");
+            assert!(
+                text.starts_with("abababab “Mail”") || name == "no",
+                "{text}"
+            );
+            assert!(!text.contains("SECRET"), "{text}");
+        }
+        let note = ItemV1 {
+            kind: ItemKind::Note,
+            fields: vec![],
+            ..mail
+        };
+        let (code, text) = picked(&note, "password").unwrap_err();
+        assert_eq!(code, 5);
+        assert!(
+            text.contains("nothing that `mpass get` could copy"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn get_totp_copies_code_not_secret() {
+        let mail = item("pw", &[], &[]);
+        let label = label(Id([0xab; 16]), &mail, None);
+        let Ok(Part::Totp(secret)) = pick(&mail, "totp", &label) else {
+            panic!("no TOTP secret");
+        };
+        // What `copy_code` copies.
+        let (code, _) = totp::current(secret).unwrap();
+        assert_eq!(code.len(), 6);
+        assert!(!secret.contains(&**code));
+    }
 
     /// Names are unique only within an account: a shared vault may have any.
     #[test]

@@ -13,10 +13,12 @@ workspace = true
 test-util = ["maurus-core/test-util"]
 
 [dependencies]
+arboard.workspace = true
 clap.workspace = true
 maurus-core.workspace = true
-# `termios` turns the terminal's echo off and on, `event` waits for input.
-rustix = { workspace = true, features = ["event", "termios"] }
+# `termios` turns the terminal's echo off and on, `event` waits for input,
+# `stdio` replaces standard output, `time` has a clock that runs in suspend.
+rustix = { workspace = true, features = ["event", "stdio", "termios", "time"] }
 unicode-normalization.workspace = true
 
 [dev-dependencies]

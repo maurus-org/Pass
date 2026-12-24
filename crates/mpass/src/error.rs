@@ -14,7 +14,6 @@ pub enum CliError {
     /// There is no terminal to prompt on.
     NoTty,
     /// There is no clipboard to copy to.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for copying, still to come"))]
     NoClipboard,
     /// The data directory holds no vault.
     NoVault,

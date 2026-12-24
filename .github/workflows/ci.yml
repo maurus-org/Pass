@@ -37,6 +37,45 @@ jobs:
           grep -q '2 passed' "$RUNNER_TEMP/memlock.txt"
       - run: cargo build --release --locked -p mpass
 
+  # The tests that need a clipboard, once with X11 and once with Wayland.
+  clipboard:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        display: [x11, wayland]
+    env:
+      # The compositor without a screen, a graphics card or input devices.
+      WLR_BACKENDS: headless
+      WLR_LIBINPUT_NO_DEVICES: "1"
+      WLR_RENDERER: pixman
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends sway wl-clipboard xauth xclip xvfb
+      - run: rustup toolchain install
+      - run: cargo test --locked -p mpass --test e2e --no-run
+      - name: Clipboard tests
+        shell: bash
+        run: |
+          tests=(cargo test --locked -p mpass --test e2e -- --ignored)
+          if [ "${{ matrix.display }}" = x11 ]; then
+            env -u WAYLAND_DISPLAY xvfb-run -a "${tests[@]}" | tee "$RUNNER_TEMP/clipboard.txt"
+          else
+            unset DISPLAY
+            export XDG_RUNTIME_DIR="$RUNNER_TEMP/runtime" WAYLAND_DISPLAY=wayland-1
+            mkdir -m 700 "$XDG_RUNTIME_DIR"
+            echo "xwayland disable" > "$RUNNER_TEMP/sway.conf"
+            env -u WAYLAND_DISPLAY sway -c "$RUNNER_TEMP/sway.conf" &
+            timeout 30 sh -c 'until [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; do sleep 0.1; done'
+            "${tests[@]}" | tee "$RUNNER_TEMP/clipboard.txt"
+          fi
+          # Renamed tests would otherwise pass by not running.
+          grep -q '5 passed' "$RUNNER_TEMP/clipboard.txt"
+
   deny:
     runs-on: ubuntu-24.04
     steps:

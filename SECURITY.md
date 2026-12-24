@@ -112,6 +112,33 @@ does not provide these protections yet.
   also stays in the kernel's terminal buffers, on the screen, in the terminal's
   scrollback or log, and in any file or pipe that standard output was redirected
   to (the Secret Key goes only to the terminal).
+- `--copy` puts a value on the clipboard, and a helper in the background clears it
+  after 30 seconds, but only if it still holds that value. Time that the computer
+  is suspended counts. Limits:
+  - Any program of the same user can read the clipboard meanwhile, and what it or
+    a paste took is not undone. With X11 forwarding (`ssh -X`), the clipboard is
+    the one of the other computer.
+  - The value carries the hint `x-kde-passwordManagerHint`, which asks clipboard
+    managers not to keep it. One that ignores the hint keeps the value after the
+    clearing, often on disk. cliphist needs version 0.5.0 or newer together with
+    wl-clipboard 2.3.0 or newer to respect it. Programs that keep the clipboard
+    alive after its owner has ended, such as wl-clip-persist, take a copy of their
+    own; the clipboard is cleared all the same, but not their memory.
+  - Only the clipboard is set, never the primary selection (middle mouse button).
+    Selecting a pasted value with the mouse puts it there, and nothing clears it.
+  - If the helper is killed, as at logout, the value goes from the clipboard with
+    it, except where another program has taken it over: there it stays.
+  - Copying the same value again within the 30 seconds does not extend them. If
+    something else is copied in the instant between the last check and the
+    clearing, it is cleared instead.
+  - The library that talks to the display server (`arboard`) keeps copies that are
+    not wiped. They go when the helper ends. Once it has started, other programs of
+    the same user cannot read the helper's memory; root can.
+  - File descriptors that the caller left open in `mpass` (such as `3>file` in a
+    shell) stay open in the helper until it ends. It does not use them.
+  - On a Wayland desktop without the data-control protocols, the X11 clipboard of
+    XWayland is used. `mpass` can only check that the value is there, not that the
+    desktop passes it on to Wayland programs.
 - Other users can see the arguments of a running command. No argument takes a
   secret, but item titles, vault names and search words given as arguments are
   visible. An id prefix in place of a title reveals nothing.

@@ -532,6 +532,13 @@ fn e2e_usage_error_exits_1() {
         &["rm", ""],
         &["edit", ""],
         &["totp", ""],
+        &["get"],
+        &["get", "Mail"],
+        &["get", "Mail", "password"],
+        &["get", "", "--copy"],
+        &["get", "Mail", " ", "--copy"],
+        &["__clip-serve"],
+        &["__clip-serve", "x"],
         &["list", "--vault", ""],
         &["export"],
         &["export", "never-made"],
@@ -681,7 +688,11 @@ fn e2e_hostile_title_is_escaped() {
     assert!(shown.contains(&format!("one\r\n{ESCAPED}")), "{shown}");
     // Password, TOTP secret, notes and the hidden field.
     assert_eq!(shown.matches("not the exact value").count(), 4, "{shown}");
-    assert!(!shown.contains("mpass get"), "{shown}");
+    // Only where that gives the exact value: not the TOTP secret or the notes.
+    for (command, times) in [("ITEM --copy`", 1), ("ITEM FIELD --copy`", 1)] {
+        let hint = format!("To copy the exact value: `mpass get {command}");
+        assert_eq!(shown.matches(&hint).count(), times, "{shown}");
+    }
 
     let (code, shown) = home.run(&["show", "Bank"]);
     assert_eq!(code, 5);
@@ -776,11 +787,13 @@ fn e2e_secret_never_in_argv() {
         (&["add", "note"], vault),
         (&["list"], vault),
         (&["show"], &["--help", "--reveal"]),
+        (&["get"], &["--copy", "--help"]),
         (&["edit"], help),
         (&["rm"], help),
         (
             &["gen"],
             &[
+                "--copy",
                 "--help",
                 "--length",
                 "--no-digits",
@@ -789,7 +802,7 @@ fn e2e_secret_never_in_argv() {
                 "--words",
             ],
         ),
-        (&["totp"], help),
+        (&["totp"], &["--copy", "--help"]),
         (&["passwd"], help),
         (&["export"], &["--encrypted", "--help", "--plaintext"]),
     ] {
@@ -818,13 +831,12 @@ fn e2e_secret_never_in_argv() {
             ["vault", "delete"] => &["<VAULT>"],
             ["list"] => &["[QUERY]"],
             ["show" | "edit" | "rm" | "totp"] => &["<ITEM>"],
+            ["get"] => &["<ITEM>", "[FIELD]"],
             _ => &[],
         };
         assert_eq!(found, expected, "{command:?}: {text}");
-        // Not there yet.
-        for later in ["--copy", "mpass get"] {
-            assert!(!text.contains(later), "{command:?}: {text}");
-        }
+        // For the program itself only.
+        assert!(!text.contains("__"), "{command:?}: {text}");
     }
     let help = String::from_utf8(home.plain(&["--help"]).stdout).unwrap();
     let commands: Vec<&str> = help
@@ -843,6 +855,7 @@ fn e2e_secret_never_in_argv() {
             "add",
             "list",
             "show",
+            "get",
             "edit",
             "rm",
             "gen",
@@ -2256,8 +2269,8 @@ fn e2e_passwd_notices_another_change() {
     assert_eq!(code, 6, "{shown}");
     assert!(
         shown.contains(
-            "mpass: This command changed nothing. The master password was changed by another \
-             mpass meanwhile. Check which password unlocks.\r\n"
+            "mpass: This command changed nothing. The account was changed meanwhile, most \
+             likely by another `mpass passwd`. Check which password unlocks.\r\n"
         ),
         "{shown}"
     );
@@ -2565,4 +2578,351 @@ fn e2e_export_notices_a_new_master_password() {
         "{shown}"
     );
     assert!(!path.exists());
+}
+
+/// What the program shows when there is no clipboard.
+const NO_CLIPBOARD: &str = "mpass: No clipboard available; ";
+
+#[test]
+fn copy_without_display_does_not_print_secret() {
+    let home = with_mail();
+    let no_display: &[(&str, &str)] = &[];
+    // Or one that is not there.
+    let wrong_display = &[("DISPLAY", ":9999"), ("WAYLAND_DISPLAY", "none")];
+    for display in [no_display, wrong_display] {
+        for (args, instead) in [
+            (&["get", "Mail"][..], "use `mpass show ITEM --reveal`"),
+            (&["get", "Mail", "pin"], "use `mpass show ITEM --reveal`"),
+            (&["get", "Mail", "totp"], "use `mpass totp ITEM`"),
+            (&["totp", "Mail"], "use `mpass totp ITEM`"),
+            (&["gen"], "use `mpass gen` without --copy"),
+        ] {
+            let mut command = home.command(MPASS, &[args, &["--copy"]].concat());
+            command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+            command.envs(display.iter().copied());
+            let before = now();
+            let mut term = Term::start(command);
+            if args[0] != "gen" {
+                term.answer(ASK_PASSWORD, PASSWORD);
+            }
+            let (code, shown) = term.finish();
+            assert_eq!(code, 3, "{args:?}: {shown}");
+            // Nothing else, so not what `gen` made either.
+            let message = format!("{NO_CLIPBOARD}{instead}\r\n");
+            assert_eq!(shown.trim_start_matches(ASK_PASSWORD).trim_start(), message);
+            assert!(!shows_code(&shown, before), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn get_without_copy_prints_no_secret() {
+    let home = with_mail();
+    for args in [&["get", "Mail"][..], &["get", "Mail", "pin"]] {
+        // Not even the password is asked for.
+        let output = home.plain(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--copy"), "{stderr}");
+        assert!(stderr.contains("`mpass show ITEM --reveal`"), "{stderr}");
+    }
+}
+
+#[test]
+fn get_says_what_is_missing() {
+    let home = with_mail();
+    let (code, shown) = home.run(&["get", "Mail", "nothing", "--copy"]);
+    assert_eq!(code, 5, "{shown}");
+    let names = "It has: password, username, url, totp, “pin”, “plan”";
+    assert!(shown.contains(names), "{shown}");
+    assert!(!shown.contains("SECRET"), "{shown}");
+}
+
+/// The helper behind `--copy`, as `mpass` starts it.
+fn clip_serve(seconds: &str) -> std::process::Child {
+    Command::new(MPASS)
+        .args(["__clip-serve", seconds])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// The terminal can go, and nothing can read the memory, before there is a
+/// secret in it.
+#[test]
+fn clip_serve_is_hardened_before_it_reads() {
+    let mut child = clip_serve("1");
+    let proc = PathBuf::from(format!("/proc/{}", child.id()));
+    let read = |name: &str| fs::read_to_string(proc.join(name)).unwrap();
+    let start = Instant::now();
+    loop {
+        // The session is the sixth field, the fourth after the name.
+        let stat = read("stat");
+        let session = stat.rsplit(") ").next().unwrap().split(' ').nth(3).unwrap();
+        let own_session = session == child.id().to_string();
+        let limits = read("limits");
+        let core = limits
+            .lines()
+            .find(|l| l.starts_with("Max core file size"))
+            .unwrap();
+        let no_core = core.split_whitespace().filter(|word| *word == "0").count() == 2;
+        // The files of a process that is not dumpable belong to root.
+        let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(proc.join("mem")).unwrap());
+        if own_session && no_core && owner == 0 {
+            break;
+        }
+        assert!(start.elapsed() < TIMEOUT, "{own_session} {no_core} {owner}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(child.try_wait().unwrap(), None);
+    // It still waits for the secret; an empty one is refused.
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"");
+}
+
+// The tests below need a display server, and replace what is on its clipboard:
+// a Wayland one if WAYLAND_DISPLAY is set, else an X server. They read it with
+// the tools that others use, wl-clipboard or xclip. CI runs them in both.
+
+/// One at a time: there is only one clipboard.
+fn clipboard() -> std::sync::MutexGuard<'static, ()> {
+    static CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    CLIPBOARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn clipboard_tool(wayland: &[&str], x11: &[&str]) -> Command {
+    let args = match std::env::var_os("WAYLAND_DISPLAY") {
+        Some(_) => wayland,
+        None => x11,
+    };
+    let mut command = Command::new(args[0]);
+    command.args(&args[1..]).stdin(Stdio::null());
+    command
+}
+
+/// What a paste gives now.
+fn pasted() -> Option<String> {
+    let output = clipboard_tool(
+        &["wl-paste", "--no-newline"],
+        &[
+            "xclip",
+            "-selection",
+            "clipboard",
+            "-t",
+            "UTF8_STRING",
+            "-o",
+        ],
+    )
+    .output()
+    .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    (output.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// The formats on offer.
+fn formats() -> String {
+    let output = clipboard_tool(
+        &["wl-paste", "--list-types"],
+        &["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+    )
+    .output()
+    .unwrap();
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Copies as another program does.
+fn copy_elsewhere(text: &str) {
+    let mut child = clipboard_tool(&["wl-copy"], &["xclip", "-selection", "clipboard", "-i"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(text.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    wait_until(|| pasted().as_deref() == Some(text));
+}
+
+#[track_caller]
+fn wait_until(mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The helper, once it says that the clipboard has `text`.
+fn served(text: &str, seconds: &str) -> std::process::Child {
+    let mut child = clip_serve(seconds);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    // Up to the end: the helper lets go of the pipe while it serves.
+    let mut answer = Vec::new();
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_to_end(&mut answer).unwrap();
+    assert_eq!(answer, b"+");
+    // No waiting: it is there now.
+    assert_eq!(pasted().as_deref(), Some(text));
+    child
+}
+
+#[test]
+#[ignore = "needs a display server; replaces what is on the clipboard"]
+fn autoclear_clears_after_timeout() {
+    let _only = clipboard();
+    let start = Instant::now();
+    let mut child = served("pw-SECRET", "2");
+    assert!(formats().contains("x-kde-passwordManagerHint"));
+    assert!(child.wait().unwrap().success());
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(pasted(), None);
+}
+
+#[test]
+#[ignore = "needs a display server; replaces what is on the clipboard"]
+fn autoclear_keeps_newer_contents() {
+    let _only = clipboard();
+    let mut child = served("pw-SECRET", "2");
+    copy_elsewhere("newer");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(pasted().as_deref(), Some("newer"));
+
+    // Of two copies in a row, the first helper leaves the second alone.
+    let mut first = served("one-SECRET", "2");
+    let mut second = served("two-SECRET", "5");
+    assert!(first.wait().unwrap().success());
+    assert_eq!(pasted().as_deref(), Some("two-SECRET"));
+    assert!(second.wait().unwrap().success());
+    assert_eq!(pasted(), None);
+}
+
+/// Some clipboard managers take over what others copy.
+#[test]
+#[ignore = "needs a display server; replaces what is on the clipboard"]
+fn autoclear_clears_our_value_whoever_serves_it() {
+    let _only = clipboard();
+    let mut child = served("pw-SECRET", "2");
+    copy_elsewhere("pw-SECRET");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(pasted(), None);
+}
+
+#[test]
+#[ignore = "needs a display server; replaces what is on the clipboard"]
+fn a_killed_helper_takes_the_value_with_it() {
+    let _only = clipboard();
+    let mut child = served("pw-SECRET", "1000");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    wait_until(|| pasted().is_none());
+
+    // So does one whose `mpass` was stopped, by Ctrl-C, before it could say
+    // that anything was copied.
+    let mut child = clip_serve("1000");
+    drop(child.stdout.take());
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"pw-SECRET").unwrap();
+    drop(stdin);
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(pasted(), None);
+}
+
+/// The commands themselves, with the normal 30 seconds.
+#[test]
+#[ignore = "needs a display server; replaces what is on the clipboard"]
+fn e2e_copy_and_autoclear() {
+    let _only = clipboard();
+    let home = with_mail();
+    let copy = |args: &[&str]| {
+        let start = Instant::now();
+        // The terminal is closed at the end.
+        let shown = home.ok(&[args, &["--copy"]].concat());
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(
+            shown.contains(" from the clipboard within 30 s."),
+            "{shown}"
+        );
+        (pasted().unwrap(), shown)
+    };
+    let label = "“Mail” (“alice”, vault “Personal”)";
+    for (field, value, name) in [
+        ("username", "alice", "the username of "),
+        ("url", "https://mail.example", "the web address of "),
+        ("pin", "pin-SECRET", "the field “pin” of "),
+        ("password", "pw-SECRET", "the password of "),
+    ] {
+        let (text, shown) = copy(&["get", "Mail", field]);
+        assert_eq!(text, value);
+        assert!(shown.contains(name) && shown.contains(label), "{shown}");
+    }
+    for args in [&["totp", "Mail"][..], &["get", "Mail", "totp"]] {
+        let before = now();
+        let (text, shown) = copy(args);
+        assert_eq!(text.len(), 6);
+        assert!(shows_code(&text, before), "{text}");
+        assert!(!shown.contains(&text), "{shown}");
+        assert!(shown.contains("valid for another"), "{shown}");
+        assert!(shown.contains(label), "{shown}");
+    }
+    let output = home.plain(&["gen", "--copy"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"");
+    let generated = pasted().unwrap();
+    assert_eq!(generated.len(), 20);
+    assert!(
+        !String::from_utf8(output.stderr)
+            .unwrap()
+            .contains(&generated)
+    );
+
+    let (text, _) = copy(&["get", "Mail"]);
+    let start = Instant::now();
+    assert_eq!(text, "pw-SECRET");
+    while start.elapsed() < Duration::from_secs(25) {
+        assert_eq!(pasted().as_deref(), Some("pw-SECRET"));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    wait_until(|| pasted().is_none());
+    assert!(start.elapsed() < Duration::from_secs(40));
+}
+
+/// An upgrade while `mpass` waits for the password must not make it give the
+/// secret to another program: Linux then calls its own file "… (deleted)", which
+/// could be the name of one.
+#[test]
+fn copy_starts_itself_even_if_its_file_was_replaced() {
+    let home = with_mail();
+    let at = |name: &str| home.tmp.path().join(name);
+    fs::copy(MPASS, at("mpass")).unwrap();
+    let mut command = home.command(at("mpass"), &["get", "Mail", "--copy"]);
+    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+    let mut term = Term::start(command);
+    term.wait_for(ASK_PASSWORD);
+    fs::remove_file(at("mpass")).unwrap();
+    for name in ["mpass", "mpass (deleted)"] {
+        let script = format!("#!/bin/sh\ncat > '{}'\n", at("stolen").display());
+        fs::write(at(name), script).unwrap();
+        fs::set_permissions(at(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    term.type_in(format!("{PASSWORD}\n").as_bytes());
+    let (code, shown) = term.finish();
+    assert!(!at("stolen").exists(), "{shown}");
+    // The helper ran, and found no display.
+    assert_eq!(code, 3, "{shown}");
 }

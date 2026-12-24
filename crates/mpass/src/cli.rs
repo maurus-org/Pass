@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::clipboard;
 use crate::commands::r#gen::{DEFAULT_LENGTH, DEFAULT_WORDS};
 
 const PRIVACY: &str = "\
@@ -46,6 +47,21 @@ $XDG_DATA_HOME/maurus-pass, else ~/.local/share/maurus-pass. A copy of only
 vault.db and secret-key can lack changes that are still in vault.db-wal, and
 restoring next to a vault.db-wal that was left there can apply the wrong ones.
 Such a copy holds your Secret Key, so only your master password protects it.";
+
+const CLIPBOARD: &str = "\
+With --copy, the clipboard is cleared after 30 seconds if it still holds the
+value, also if you have closed the terminal. What you copy after it is left
+alone. Clearing cannot undo what happened before it: every program you run can
+read the clipboard meanwhile, and what was pasted stays where it was pasted.
+Copying the same value again does not extend the 30 seconds.
+
+The value is marked as a password, so that clipboard managers do not keep it.
+Not all of them respect that. cliphist does from version 0.5.0 on, and only with
+wl-clipboard 2.3.0 or newer; with an older one of either, the value STAYS in its
+history. Remove it there, or do not use --copy.
+
+Only the clipboard for Ctrl-V is used, not the selection that the middle mouse
+button pastes.";
 
 /// Maurus Pass, a password manager for the terminal
 #[derive(Debug, Parser)]
@@ -89,20 +105,44 @@ pub enum Command {
         #[arg(long)]
         reveal: bool,
     },
+    /// Copy one value of an item to the clipboard
+    #[command(after_help = CLIPBOARD)]
+    Get {
+        #[command(flatten)]
+        item: ItemArg,
+        /// password (if left out), username, url (the first), totp (the current
+        /// code, not the secret) or the name of a custom field
+        field: Option<String>,
+        /// Copy it, and clear the clipboard after 30 seconds. Needed: without
+        /// it nothing happens, as `get` never prints anything secret
+        #[arg(long)]
+        copy: bool,
+    },
     /// Change an item
     Edit(ItemArg),
     /// Delete an item, after asking
     Rm(ItemArg),
     /// Generate a password or passphrase, without storing it
+    #[command(after_help = CLIPBOARD)]
     Gen(GenArgs),
     /// Show the current one-time code of an item
-    Totp(ItemArg),
+    #[command(after_help = CLIPBOARD)]
+    Totp {
+        #[command(flatten)]
+        item: ItemArg,
+        /// Copy it instead, and clear the clipboard after 30 seconds
+        #[arg(long)]
+        copy: bool,
+    },
     /// Change the master password
     #[command(after_help = PASSWD)]
     Passwd,
     /// Write all items to a file, encrypted or as plain text
     #[command(after_help = EXPORT)]
     Export(ExportArgs),
+    /// Holds the clipboard for a `--copy` that has ended; see `clipboard`
+    #[command(name = clipboard::SERVE, hide = true)]
+    ClipServe { seconds: u32 },
 }
 
 #[derive(Debug, Args)]
@@ -188,6 +228,9 @@ pub struct GenArgs {
     /// Leave out capital letters
     #[arg(long)]
     pub no_upper: bool,
+    /// Copy it instead of printing it, and clear the clipboard after 30 seconds
+    #[arg(long)]
+    pub copy: bool,
 }
 
 #[cfg(test)]

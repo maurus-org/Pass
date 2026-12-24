@@ -2,6 +2,7 @@
 
 use maurus_core::{CharsetOpts, generate_passphrase, generate_password};
 
+use super::copy;
 use crate::cli::GenArgs;
 use crate::error::CliError;
 use crate::render::{print, safe, warn};
@@ -40,6 +41,14 @@ pub fn run(args: &GenArgs) -> Result<(), CliError> {
             &safe(&format!("{bits:.0}")),
             &" bits of randomness; make it longer for anything important",
         ]);
+    }
+    if args.copy {
+        let what = if args.words.is_some() {
+            "a new passphrase, which is stored nowhere else"
+        } else {
+            "a new password, which is stored nowhere else"
+        };
+        return copy(&generated, &safe(what), "`mpass gen` without --copy");
     }
     print(&[&safe(&generated)])
 }

@@ -13,12 +13,13 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use maurus_core::{CoreError, DataDir, SecretString, Session};
+use maurus_core::{CoreError, DataDir, SecretString, Session, Zeroizing};
 
 use crate::cli::Command;
+use crate::clipboard::{self, CLEAR_AFTER, copy_with_autoclear};
 use crate::error::CliError;
 use crate::prompt::{ANSWER_YES_OR_NO, print_to_tty, prompt_choice, prompt_secret};
-use crate::render::{Piece, join, safe, warn};
+use crate::render::{Piece, Safe, join, safe, warn};
 
 /// Runs a command. `warnings` are those of `harden_process`.
 pub fn run(command: Command, warnings: &[&'static str]) -> Result<(), CliError> {
@@ -29,12 +30,14 @@ pub fn run(command: Command, warnings: &[&'static str]) -> Result<(), CliError> 
         Command::Add(command) => item::add(command),
         Command::List { query, vault } => item::list(query.as_deref(), vault.as_deref()),
         Command::Show { item, reveal } => item::show(&item.item, reveal),
+        Command::Get { item, field, copy } => item::get(&item.item, field.as_deref(), copy),
         Command::Edit(item) => item::edit(&item.item),
         Command::Rm(item) => item::rm(&item.item),
         Command::Gen(args) => r#gen::run(&args),
-        Command::Totp(item) => totp::run(&item.item),
+        Command::Totp { item, copy } => totp::run(&item.item, copy),
         Command::Passwd => passwd::run(),
         Command::Export(args) => export::run(&args),
+        Command::ClipServe { seconds } => clipboard::serve(seconds),
     }
 }
 
@@ -125,6 +128,27 @@ fn again<T>(mut ask: impl FnMut() -> Result<T, CliError>) -> Result<T, CliError>
             done => return done,
         }
     }
+}
+
+/// Copies `value` and says, on standard error, `what` it was and when it goes.
+/// `otherwise` is what to use without a clipboard.
+fn copy(value: &Zeroizing<String>, what: &Safe, otherwise: &str) -> Result<(), CliError> {
+    copy_with_autoclear(value, CLEAR_AFTER).map_err(|error| match error {
+        CliError::NoClipboard => CliError::Told(
+            format!("No clipboard available; use {otherwise}"),
+            Box::new(error),
+        ),
+        error => error,
+    })?;
+    let seconds = safe(&CLEAR_AFTER.as_secs().to_string());
+    warn(&[
+        &"Copied ",
+        what,
+        &". It will be cleared from the clipboard within ",
+        &seconds,
+        &" s.",
+    ]);
+    Ok(())
 }
 
 /// Refuses an empty name for an item or a vault, before the password.
