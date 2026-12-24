@@ -434,6 +434,12 @@ mpass passwd                       change master password (re-wraps account keys
   restore it into an empty one. The copy includes the Secret Key.
 - **Data location:** `$XDG_DATA_HOME/maurus-pass/` with mode 0700 and the
   database at 0600. The app refuses to run if permissions are looser.
+- **Limit of `mpass passwd`:** it seals the same account keys under the new
+  password. Whoever has an older copy of the data directory, which includes the
+  Secret Key, and the old password can therefore also open later versions of the
+  vault. The help says so and advises making a new backup and then deleting the
+  old ones. Replacing the account keys and rotating every vault key (§7.5a) is a
+  separate operation, built in Phase 4.
 
 ## 9a. Local threat model (Phase 1)
 In scope: theft of the disk or of the database file; other users on the same
