@@ -587,7 +587,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - `Io`: "The disk failed during the change. Keep BOTH passwords and check which one unlocks."
   - `Busy`: "Nothing changed. Your old password is still valid. Try again."
   - Any other error: "This command changed nothing." followed by the reason. For `Integrity` or `Crypto`, add that the account may have been changed elsewhere, for example by another `mpass passwd`.
-- **Known gap:** Phase 1 has no import command, so an encrypted export can only be read back by `decrypt_export`. Import comes in Phase 3 with a batch append API. Until then the documented backup is a copy of the **whole data directory** made while `mpass` is not running, restored into an empty directory. Copying only `vault.db` and `secret-key` can lose changes still in `vault.db-wal`, and restoring next to a leftover `-wal` can apply the wrong ones. Such a copy holds the Secret Key, so only the master password protects it. `export --help` and the README say all of this.
+- **Import:** Task 15 adds `mpass import FILE`. The documented full backup, which keeps the same account, is a copy of the **whole data directory** made while `mpass` is not running, restored into an empty directory. Copying only `vault.db` and `secret-key` can lose changes still in `vault.db-wal`, and restoring next to a leftover `-wal` can apply the wrong ones. Such a copy holds the Secret Key, so only the master password protects it. `export --help` and the README say all of this.
 
 - [ ] **Step 1: Write the failing tests:** `export_roundtrip`; `export_wrong_passphrase_fails`; `export_tampered_header_fails`; `export_rejects_weak_params`; `export_refuses_empty_passphrase`; `export_refuses_master_password`; `export_test_vector` (a fixed export file and passphrase, produced by `tools/vectors/export.py`, decrypts to known items); `derive_export_key_test_vector`; `e2e_export_refuses_existing_file_and_symlink` (both modes); `e2e_plaintext_export_requires_phrase`; `e2e_passwd_then_unlock`; `e2e_passwd_busy_says_nothing_changed`.
 - [ ] **Step 2:** Run the tests. Expected: FAIL.
@@ -625,7 +625,80 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 - [ ] **Step 4:** Run the tests. Expected: PASS. CI gets an `xvfb` job for the ignored tests.
 - [ ] **Step 5:** Commit `feat(cli): clipboard copy with auto-clear`.
 
-### Task 15: Phase 1 security pass and README
+### Task 15: Import an encrypted export
+
+*(Added on the user's request, 2026-12-24. Revised after two reviews.)*
+
+The author of the file is **not trusted**: they know its passphrase, so decrypting it proves nothing about its contents.
+
+**Files:**
+- Create: `crates/mpass/src/commands/import.rs`, `crates/maurus-core/src/import.rs`
+- Modify: `crates/maurus-core/src/{export.rs,error.rs,lib.rs,model.rs,session/items.rs,session/vaults.rs,session/verify.rs}`, `crates/mpass/src/{cli.rs,error.rs,commands/mod.rs,commands/export.rs,commands/item.rs}`, `crates/mpass/tests/e2e.rs`, `SECURITY.md`
+
+**Limits** (constants in `export.rs`, enforced by export **and** import):
+- File 64 MiB; 1,000 vaults; 100,000 items in total; per item 200 custom fields and 100 web addresses; 1,000,000 fields and addresses together in the file. An item is also bound by the existing 1 MiB limit.
+- Import enforces them **while decoding**: counts are checked before elements are built, through a counting pass or a bounded deserializer. An empty note takes 4 bytes in the file and 168 in memory, so a limit on the file size alone does not bound memory. Target: decoding any file within the limits stays under 512 MiB above the KDF's own memory; a test measures it.
+- `export --encrypted` refuses, before writing anything, a vault set that import would refuse, names the limit and, if one item is the cause, the item (label, escaped), and points to the backup of the data directory. `--plaintext` has no such limit.
+- `add` and `edit` enforce the two limits per item, so nothing new can be stored that cannot be exported. An item stored earlier that is over a limit can still be edited, as long as the edit does not add to that count.
+
+**Interfaces:**
+- `pub fn inspect_export(header: &[u8]) -> ExportKind` with `Encrypted | Plaintext | NotAnExport | NewerVersion | BadParameters`. It reads public bytes only and needs no passphrase.
+- `pub struct Export` — made only by `decrypt_export`, so holding one proves that the limits were checked. Read access through `vaults()`: name and items. Existing callers and tests change accordingly.
+- `decrypt_export(bytes, passphrase) -> Result<Export, CoreError>` accepts each of m, t and p only from the floor up to `KdfParams::DEFAULT`. Exports are always written with `DEFAULT`. Out of range or a newer format version: `CoreError::BadExport(ExportKind)`, before any derivation. A wrong passphrase or damage stays `Crypto`.
+- `pub fn check_item(item: &ItemV1) -> Result<(), CoreError>` in `model.rs`, called by `add_item`, `update_item` and import; the CLI prompts keep their friendlier messages:
+  - the title is not empty after trimming, and custom field names are not empty;
+  - no `\n` or `\r` (only these count as line breaks) in title, username, password, web addresses, field names and field values. Notes may have them;
+  - a TOTP secret, if present, is one that `totp_now` accepts;
+  - the limits per item. `update_item` skips a limit the stored item already exceeds, if the count does not grow.
+  - Apart from the limits, it must never refuse an item that an earlier `mpass` could store through its prompts. Hostile but storable text (escape codes, bidi, U+2028) is **accepted** and escaped on output, as always.
+  - Shipped tests that store items the prompts would refuse change: `HOSTILE` in `tests/e2e.rs` loses its CR and gets a TOTP secret that is hostile but valid, `otpauth://totp/<hostile text>?secret=…` (CR escaping stays covered in `render`; a unit test keeps an invalid hostile TOTP secret going through the output path), and the TOTP secret of `login()` in `model.rs` becomes valid.
+- **Errors:** `CoreError::OverLimit(&'static str)` names the limit when a total is exceeded, or a limit is found while decoding; `BadEntry` where the item is known. Neither is ever shown as a wrong passphrase, and `export` checks the limits before asking for its passphrase (its prompt loop takes `InvalidInput` for a bad passphrase). All new variants exit with 1. `Display` and `Debug` of `BadEntry` leave out the title, which the file's author chose; the CLI adds it, shortened and escaped. When `item` is `None`, `title` is the vault's name.
+- The limits per item live in a function of their own that `update_item` calls with the old and new counts.
+- `Session::plan_import(&mut self, export: Export) -> Result<ImportPlan, CoreError>`
+  - Validates every vault name and item. One bad entry refuses the whole file: `CoreError::BadEntry { vault: usize, item: Option<usize>, title: String, reason: &'static str }`. The CLI shows the positions and the shortened, escaped title, never another value.
+  - Decides the names. `ImportPlan` gives read access to `vaults()` (`exported_name`, `new_name`, `fills_existing`, `items`) and `clashes()` (`count`, up to five example titles, `complete: bool`).
+  - Remembers the state it was made for: the ids, names and heads of all vaults.
+  - **Clashes:** an imported title that equals an existing one or is contained in it, ignoring case, as `resolve` compares. The other direction does no harm: an exact title wins. Imported titles longer than the longest existing one are skipped, and the shortest are compared first. The work is bounded by a fixed budget (total bytes compared); when it runs out, `complete` is false and the question says that not all titles were compared.
+- `Session::import(&mut self, plan: &ImportPlan) -> Result<(), CoreError>`
+  - One write transaction, all or nothing. If the remembered state no longer holds, `Changed`, and nothing is written.
+  - Existing vaults are verified once. Each new log is appended as a batch with one verification at the end. Nothing may be quadratic, in items or in vaults, in `plan_import` either.
+  - Items get new ids and start at revision 1.
+
+**Names:**
+- Each exported vault becomes a new vault, with one exception: if the account holds no live items at all, an exported vault may fill the empty existing vault of the same name (the `Personal` that `init` just made). Each empty vault is filled at most once. A vault whose items were all deleted counts as empty. Phase 4 must never fill a shared vault this way.
+- If the account already holds live items, **every** imported vault is called "<name> (imported)", so that nothing imported looks like the user's own, and no imported vault can become the default one for `add`. (In an account without live items an imported `Personal` can become the default, which is wanted when restoring.)
+- Names must be unique, ignoring case, among existing vaults and within the file: next come "(imported 2)", "(imported 3)", with a counter per name. Shortening to the length limit cuts the original name at a character boundary, trims trailing spaces, and checks uniqueness again.
+
+**`mpass import FILE`:**
+1. Open with `O_NONBLOCK`, `fstat` that it is a regular file (a symlink to one is fine; a FIFO or device is refused), and read at most the limit plus one byte into a wiped buffer. `inspect_export` gives each kind its own message, before any password: not an `mpass` export; a plaintext export, which cannot be imported; made by a newer version; not genuine; larger than any `mpass` export can be.
+2. Unlock, then ask for the export's passphrase (once, no strength rule). A wrong passphrase or a damaged file gives one message, exit 1: "Could not open the export: wrong passphrase, or the file is damaged."
+3. Show the plan: at most 20 vaults with shortened names and item counts, then totals. Then:
+   - "Whoever made this file chose everything in it. Import only files you made or trust."
+   - If there are clashes, say how many and name up to five, shortened and escaped: `mpass get bank` would find an imported "bank" before your own "Bank of Mars".
+   - "Import? [y/N]"
+4. After success, say what was imported and where. Remind the user that the file still holds everything, and that importing it again makes a second copy.
+- An export without vaults says that there is nothing to import, exit 0. Empty vaults are imported as empty vaults.
+- Every failure or cancel after unlocking says that nothing was imported, except any `Io` from `Session::import`: "The disk failed during the import. It may or may not have been saved: check `mpass list` before trying again." `Busy` offers to try again. `Changed` says that the vault changed meanwhile, and to run the import again.
+- `export` texts, `--help` and SECURITY.md no longer say that the file cannot be read back. Restoring on a new computer: `mpass init`, then `mpass import FILE`. That is a new account with a new Secret Key. The full backup of the data directory stays the way to keep the same account.
+- SECURITY.md: vault names, titles and usernames are not wiped after decoding, unlike passwords and notes. Also one line on the clipboard: a value copied again in the second after it was cleared may be cleared at once.
+- Importing from other password managers stays in Phase 3.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `import_roundtrip` — export, import into a fresh account, export again: the same vaults and items, compared without regard to order, allowing for an extra empty `Personal`.
+  - `import_fills_empty_personal_once` (with "Personal" and "personal" in the file); `import_marks_every_vault_when_items_exist`; `import_never_changes_an_existing_vault`; `imported_personal_is_not_the_default_vault`
+  - `import_names_are_unique` (the file holds "X" and "X (imported)"; long multi-byte names); `import_twice_makes_a_second_copy`
+  - `import_is_all_or_nothing` (a bad last item; a failure injected halfway); `import_refuses_a_stale_plan`
+  - `import_limits_hold_while_decoding` (tiny vaults, items, fields and addresses, one element over each limit; bounded memory); `whatever_export_writes_can_be_imported` (at each limit; one above is refused by export)
+  - `import_work_is_linear` (count verifications for 5,000 items, and for 1,000 vaults of the same name); `imported_logs_verify_afresh`
+  - `check_item_accepts_all_the_prompts_accept`; `decrypt_export_refuses_parameters_above_default` (each of m, t, p); `inspect_export_tells_kinds_apart`
+  - `e2e_export_then_import_on_a_new_account`; `e2e_import_wrong_passphrase`; `e2e_import_declined_changes_nothing`; `e2e_import_warns_about_clashing_titles`; `e2e_import_escapes_hostile_names`; `e2e_import_refuses_fifo_and_plaintext`; `e2e_import_disk_failure_text` (or a unit test of the message); `e2e_import_shows_at_most_20_vaults`; `e2e_import_without_vaults` and with empty ones; `e2e_import_retries_when_busy`; `e2e_import_refuses_a_file_over_the_limit`
+  - `clash_search_is_bounded` (many long titles; `complete` is false); `add_and_edit_enforce_the_item_limits` (including an older item over a limit that can still be edited)
+- [ ] **Step 2:** Run the tests. Expected: FAIL.
+- [ ] **Step 3:** Implement the items listed under Interfaces.
+- [ ] **Step 4:** Run the tests. Expected: PASS.
+- [ ] **Step 5:** Commit `feat: import an encrypted export`.
+
+### Task 16: Phase 1 security pass and README
 
 **Files:**
 - Create: `README.md` — install, quick start, Secret Key explanation, backups, threat model summary.

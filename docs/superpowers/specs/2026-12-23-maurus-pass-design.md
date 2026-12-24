@@ -413,6 +413,7 @@ mpass totp ITEM [--copy]
 mpass export --encrypted FILE      sealed with a separate export passphrase (Argon2id + XChaCha20-Poly1305),
                                    versioned format with test vectors; plaintext export requires
                                    typing a confirmation phrase
+mpass import FILE                  load an encrypted export; adds vaults, never changes existing items
 mpass passwd                       change master password (re-wraps account keys only)
 ```
 
