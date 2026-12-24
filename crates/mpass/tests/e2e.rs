@@ -2167,7 +2167,7 @@ fn e2e_passwd_then_unlock() {
     let (code, shown) = term.finish();
     assert_eq!(code, 0, "{shown}");
     assert!(
-        shown.contains("\nYour new master password is now in effect.\r\nDelete the backups"),
+        shown.contains("\nYour new master password is now in effect.\r\nMake a new backup, then"),
         "{shown}"
     );
     assert!(shown.contains("too short") && shown.contains("do not match"));
@@ -2253,12 +2253,14 @@ fn e2e_passwd_notices_another_change() {
     term.type_in(format!("{NEW_PASSWORD}\n").as_bytes());
     term.answer(AGAIN, NEW_PASSWORD);
     let (code, shown) = term.finish();
-    assert_eq!(code, 4, "{shown}");
+    assert_eq!(code, 6, "{shown}");
     assert!(
-        shown.contains("mpass: This command changed nothing. Reason: "),
+        shown.contains(
+            "mpass: This command changed nothing. The master password was changed by another \
+             mpass meanwhile. Check which password unlocks.\r\n"
+        ),
         "{shown}"
     );
-    assert!(shown.contains("another `mpass passwd`"), "{shown}");
     assert!(!shown.contains("still valid"), "{shown}");
     assert!(unlocks(&home, theirs));
 }
@@ -2532,7 +2534,8 @@ fn e2e_passwd_help_names_its_limit() {
     let help = String::from_utf8(output.stdout).unwrap();
     let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
     for part in [
-        "any later copy of your vault too. Delete old backups.",
+        "any later copy of your vault too. Make a new backup, then delete the ones you made before.",
+        "change the passwords and other secrets in them, such as TOTP secrets and recovery codes",
         "If someone may already have both, a new master password does not help.",
         "Make a new vault with `mpass init` in another directory",
     ] {

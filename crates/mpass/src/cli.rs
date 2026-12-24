@@ -20,12 +20,13 @@ const PASSWD: &str = "\
 Your vaults, items, Secret Key and account keys stay the same; the keys are only
 locked again with the new password. So whoever has a copy of the data directory
 from before the change AND the old password can open that copy, and with the keys
-in it any later copy of your vault too. Delete old backups.
+in it any later copy of your vault too. Make a new backup, then delete the ones
+you made before.
 
 If someone may already have both, a new master password does not help. Make a new
 vault with `mpass init` in another directory (set MPASS_DATA_DIR), add your items
-there, and change the passwords stored in them on every site: the old ones are
-known.";
+there, and change the passwords and other secrets in them, such as TOTP secrets
+and recovery codes, on every site: the old ones are known.";
 
 const EXPORT: &str = "\
 FILE must not exist yet. Only you can read it (mode 0600). It holds every item

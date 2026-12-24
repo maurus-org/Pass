@@ -80,9 +80,10 @@ does not provide these protections yet.
 - `mpass passwd` seals the same account keys again; it does not replace them.
   Whoever has an older copy of the data directory (which holds the Secret Key),
   or old sealed keys left on the disk and the Secret Key, and also the old
-  password, can open later versions of the vault as well. Delete old backups. If
-  someone may have both, make a new vault in a new directory and change the
-  passwords stored in the old one.
+  password, can open later versions of the vault as well. Make a new backup, then
+  delete the ones you made before. If someone may have both, make a new vault in a
+  new directory and change the passwords and other secrets in the old one, such as
+  TOTP secrets and recovery codes.
 - The data directory checks look at owners and mode bits, not POSIX ACLs.
 - Someone able to edit the whole database can remove a vault completely (all its
   rows in every table) or restore an older copy of the file. The newest log head

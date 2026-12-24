@@ -266,6 +266,7 @@ mod tests {
     use super::*;
     use crate::model::tests::{login, secret};
     use crate::session::vaults::BEFORE_EACH_VAULT;
+    use crate::store::TRANSACTIONS;
     use crate::{CustomField, DataDir, ItemKind};
 
     const MASTER: &str = "master p\u{00E4}ssword";
@@ -430,8 +431,9 @@ mod tests {
         }
     }
 
-    /// Between any two vaults, another connection cannot write, so that an
-    /// export is one state of them all.
+    /// An export reads everything in a single transaction, during which no other
+    /// connection can write. That none can write before each vault is not
+    /// enough: it would be so with a transaction for each vault as well.
     #[test]
     fn export_is_one_state_of_all_vaults() {
         let (_tmp, dir, mut session) = session();
@@ -450,8 +452,10 @@ mod tests {
             );
             counted.set(counted.get() + 1);
         })));
+        TRANSACTIONS.set(0);
         let json = export_plaintext(&mut session).unwrap();
         BEFORE_EACH_VAULT.set(None);
+        assert_eq!(TRANSACTIONS.get(), 1);
         assert_eq!(tries.get(), 2);
         assert_eq!(*json, *to_json(&expected));
     }

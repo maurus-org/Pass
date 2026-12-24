@@ -280,8 +280,11 @@ impl Session {
     /// be read; [`CoreError::InvalidInput`] if `new` is empty;
     /// [`CoreError::OutOfMemory`] if the memory for the key derivation cannot
     /// be allocated;
-    /// [`CoreError::Integrity`] if the `secret-key` file or the account
-    /// changed since unlock; [`CoreError::Busy`] if another process keeps the
+    /// [`CoreError::Changed`] if the password was changed elsewhere since
+    /// unlock, so that `old` no longer opens the account, or during this call;
+    /// [`CoreError::Integrity`] if the `secret-key` file was replaced or the
+    /// account changed in a way that no password change does;
+    /// [`CoreError::Busy`] if another process keeps the
     /// database locked; [`CoreError::Io`] if the database cannot be read or
     /// written, which during the commit leaves the outcome unknown (see
     /// above).
@@ -295,7 +298,11 @@ impl Session {
         }
         let secret_key = self.secret_key()?;
         let account = self.current_account()?;
-        let checked = open_account(&account, old, &secret_key)?;
+        let checked = open_account(&account, old, &secret_key).map_err(|error| match error {
+            // `old` opened the account this session knows.
+            CoreError::Crypto if account != self.account => CoreError::Changed,
+            error => error,
+        })?;
         if checked.public() != self.public {
             return Err(CoreError::Crypto);
         }
@@ -316,10 +323,8 @@ impl Session {
             hook();
         }
         self.store.tx(|tx| {
-            if tx.get_account()?.as_ref() != Some(&account) {
-                return Err(CoreError::Integrity(
-                    "the account changed during the password change",
-                ));
+            if still_ours(tx.get_account()?, &account)? != account {
+                return Err(CoreError::Changed);
             }
             tx.put_account(&updated)
         })?;
@@ -345,11 +350,6 @@ impl Session {
     ) -> Result<bool, CoreError> {
         let secret_key = self.secret_key()?;
         let account = self.current_account()?;
-        // Else every password would seem to be wrong.
-        account.kdf.validate().map_err(|_| KDF_OUT_OF_RANGE)?;
-        if !could_follow(&account, &self.account) {
-            return Err(CoreError::Integrity("the account was replaced or damaged"));
-        }
         match open_account(&account, password, &secret_key) {
             Ok(_) => Ok(true),
             Err(CoreError::Crypto) if account == self.account => Ok(false),
@@ -360,14 +360,21 @@ impl Session {
         }
     }
 
-    /// This session's account as it is stored now.
+    /// This session's account as it is stored now: as at unlock, or as password
+    /// changes since can have made it.
     fn current_account(&mut self) -> Result<AccountRow, CoreError> {
-        // It was there at unlock, so a missing one is a change as well.
-        self.store
-            .tx(|tx| tx.get_account())?
-            .filter(|account| account.id == self.account_id)
-            .ok_or(CoreError::Integrity("the account changed since unlock"))
+        still_ours(self.store.tx(|tx| tx.get_account())?, &self.account)
     }
+}
+
+/// The account `stored`, if password changes can have made it out of `known`.
+fn still_ours(stored: Option<AccountRow>, known: &AccountRow) -> Result<AccountRow, CoreError> {
+    let stored = stored
+        .filter(|stored| could_follow(stored, known))
+        .ok_or(CoreError::Integrity("the account was replaced or damaged"))?;
+    // Else every password would seem to be wrong.
+    stored.kdf.validate().map_err(|_| KDF_OUT_OF_RANGE)?;
+    Ok(stored)
 }
 
 /// Whether password changes can have made `new` out of `old`: they keep the
@@ -967,5 +974,54 @@ mod tests {
             Session::unlock(&dir, &pw("new password")).err(),
             Some(CoreError::Crypto)
         );
+    }
+
+    /// No damage: the user only has to find out which password is valid.
+    #[test]
+    fn change_password_after_another_one_is_changed() {
+        let change = |session: &mut Session, new: &str| {
+            session.change_password(&pw("password"), &pw(new)).map(drop)
+        };
+        // Before the call.
+        let (_tmp, dir) = data_dir();
+        let mut session = init(&dir).unwrap();
+        let mut other = Session::unlock(&dir, &pw("password")).unwrap();
+        change(&mut other, "theirs").unwrap();
+        assert_eq!(change(&mut session, "ours"), Err(CoreError::Changed));
+        Session::unlock(&dir, &pw("theirs")).unwrap();
+
+        // While the new key is being derived.
+        let (_tmp, dir) = data_dir();
+        let mut session = init(&dir).unwrap();
+        let mut other = Session::unlock(&dir, &pw("password")).unwrap();
+        HOOKS.with_borrow_mut(|hooks| {
+            hooks.before_password_commit = Some(Box::new(move || {
+                // Runs the hook too, but it has been taken.
+                change(&mut other, "theirs").unwrap();
+            }));
+        });
+        assert_eq!(change(&mut session, "ours"), Err(CoreError::Changed));
+        Session::unlock(&dir, &pw("theirs")).unwrap();
+    }
+
+    /// What no password change does is not reported as one.
+    #[test]
+    fn change_password_refuses_a_replaced_account() {
+        let (_tmp, dir) = data_dir();
+        let mut session = init(&dir).unwrap();
+        let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+        conn.execute("UPDATE account SET x25519_pub = zeroblob(32)", [])
+            .unwrap();
+        let result = session.change_password(&pw("password"), &pw("new password"));
+        assert!(matches!(result, Err(CoreError::Integrity(_))), "{result:?}");
+    }
+
+    /// A wrong old password is not a change by someone else.
+    #[test]
+    fn change_password_with_a_wrong_old_one_is_crypto() {
+        let (_tmp, dir) = data_dir();
+        let mut session = init(&dir).unwrap();
+        let result = session.change_password(&pw("wrong"), &pw("new password"));
+        assert_eq!(result, Err(CoreError::Crypto));
     }
 }

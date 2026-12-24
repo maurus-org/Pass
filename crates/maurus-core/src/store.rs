@@ -291,6 +291,8 @@ impl Store {
         &mut self,
         f: impl FnOnce(&Tx<'_>) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
+        #[cfg(test)]
+        TRANSACTIONS.set(TRANSACTIONS.get() + 1);
         let tx = Tx(self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -853,6 +855,12 @@ fn db_error(error: rusqlite::Error) -> CoreError {
         Error::SqlInputError { .. } => NOT_A_VAULT,
         _ => CoreError::Io("database error".to_owned()),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many transactions this thread has begun.
+    pub(crate) static TRANSACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

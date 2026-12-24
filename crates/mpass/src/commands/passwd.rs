@@ -43,8 +43,9 @@ fn in_effect(changed: &PasswordChanged) -> Vec<&'static dyn Piece> {
     }
     // The account keys stay the same: they are only sealed again.
     parts.push(
-        &"\nDelete the backups you made before. Whoever has one and your old password can open \
-          not only that backup, but any later copy of your vault too. See `mpass passwd --help`.",
+        &"\nMake a new backup, then delete the ones you made before. Whoever has one of those and \
+          your old password can open not only that backup, but any later copy of your vault too. \
+          See `mpass passwd --help`.",
     );
     parts
 }
@@ -59,12 +60,14 @@ fn failed(error: CoreError) -> CliError {
         CoreError::Busy => {
             "Nothing changed. Your old password is still valid. Try again.".to_owned()
         }
-        // Not that the vault is damaged, as elsewhere: more likely the account
-        // is just no longer the one that was unlocked.
+        CoreError::Changed => "This command changed nothing. The master password was changed by \
+                               another mpass meanwhile. Check which password unlocks."
+            .to_owned(),
+        // Not that the vault is damaged, as elsewhere: perhaps the account or
+        // the Secret Key file is just no longer the one that was unlocked.
         CoreError::Integrity(_) | CoreError::Crypto => format!(
             "This command changed nothing. Reason: {error}. The account may have been changed \
-             elsewhere since you typed your password, for example by another `mpass passwd`. Check \
-             which password unlocks."
+             elsewhere since you typed your password. Check which password unlocks."
         ),
         _ => return unchanged(error.into()),
     };
@@ -91,7 +94,7 @@ mod tests {
         };
         for text in [text(true), text(false)] {
             assert!(text.starts_with("Your new master password is now in effect.\n"));
-            assert!(text.contains("Delete the backups you made before."));
+            assert!(text.contains("\nMake a new backup, then delete the ones you made before."));
             assert!(text.contains("any later copy of your vault too"));
         }
         assert!(!text(true).contains("remain on this disk"));
@@ -110,6 +113,12 @@ mod tests {
             (
                 CoreError::Busy,
                 "Nothing changed. Your old password is still valid. Try again.",
+                6,
+            ),
+            (
+                CoreError::Changed,
+                "This command changed nothing. The master password was changed by another mpass \
+                 meanwhile. Check which password unlocks.",
                 6,
             ),
             (
