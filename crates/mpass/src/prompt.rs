@@ -46,7 +46,7 @@ use rustix::termios::{
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::CliError;
-use crate::render::{Piece, Safe, join, safe, short_quoted};
+use crate::render::{Piece, Safe, join, safe, short_quoted, terminal_width};
 
 /// Common passwords of at least [`MIN_PASSWORD_CHARS`] characters, one a line,
 /// folded as by [`fold`], sorted. See `data/README.md`.
@@ -148,6 +148,12 @@ pub fn prompt_notes(label: &impl Piece) -> Result<Zeroizing<String>, CliError> {
 /// [`CliError::Io`]; else what `work` returns.
 pub fn uninterrupted<T>(work: impl FnOnce() -> Result<T, CliError>) -> Result<T, CliError> {
     with_tty(Echo::Off, |_, _| work())
+}
+
+/// How wide the terminal is that [`print_to_tty`] writes to, if there is one.
+pub fn tty_width() -> Option<usize> {
+    let tty = open_terminal(Path::new(TTY)).ok();
+    tty.and_then(terminal_width)
 }
 
 /// Writes `text` to the terminal, wherever standard output goes.

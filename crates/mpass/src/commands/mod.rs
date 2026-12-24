@@ -2,6 +2,7 @@
 
 mod export;
 pub mod r#gen;
+mod import;
 mod init;
 mod item;
 mod passwd;
@@ -19,7 +20,7 @@ use crate::cli::Command;
 use crate::clipboard::{self, CLEAR_AFTER, copy_with_autoclear};
 use crate::error::CliError;
 use crate::prompt::{ANSWER_YES_OR_NO, print_to_tty, prompt_choice, prompt_secret};
-use crate::render::{Piece, Safe, join, safe, warn};
+use crate::render::{Piece, Safe, join, safe, short_quoted, warn};
 
 /// Runs a command. `warnings` are those of `harden_process`.
 pub fn run(command: Command, warnings: &[&'static str]) -> Result<(), CliError> {
@@ -37,6 +38,7 @@ pub fn run(command: Command, warnings: &[&'static str]) -> Result<(), CliError> 
         Command::Totp { item, copy } => totp::run(&item.item, copy),
         Command::Passwd => passwd::run(),
         Command::Export(args) => export::run(&args),
+        Command::Import { file } => import::run(&file),
         Command::ClipServe { seconds } => clipboard::serve(seconds),
     }
 }
@@ -128,6 +130,53 @@ fn again<T>(mut ask: impl FnMut() -> Result<T, CliError>) -> Result<T, CliError>
             done => return done,
         }
     }
+}
+
+/// Does `work`. While another program keeps the vault busy, offers to try again,
+/// so that what the user has typed is not lost. `nothing_yet` says that nothing
+/// has happened so far.
+///
+/// # Errors
+/// [`CoreError::Busy`] if the user does not want to; else those of `work`.
+fn while_busy<T>(
+    nothing_yet: &'static str,
+    mut work: impl FnMut() -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    loop {
+        match work() {
+            Err(CliError::Core(CoreError::Busy)) => {
+                tell(&[
+                    &"The vault is busy: another program is using it. ",
+                    &nothing_yet,
+                ])?;
+                if !confirm(&"Try again? [Y/n] ", true)? {
+                    return Err(CoreError::Busy.into());
+                }
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Adds the title to [`CoreError::BadEntry`], which leaves it out because whoever
+/// made the export chose it. Other errors stay as they are.
+fn name_entry(error: CoreError) -> CliError {
+    let CoreError::BadEntry {
+        vault,
+        item,
+        title,
+        reason,
+    } = &error
+    else {
+        return error.into();
+    };
+    // People count from 1.
+    let place = match item {
+        Some(item) => format!("item {} of vault {}", item + 1, vault + 1),
+        None => format!("vault {}", vault + 1),
+    };
+    let text = format!("{place}, {}: {reason}", short_quoted(title).text());
+    CliError::Told(text, Box::new(error.into()))
 }
 
 /// Copies `value` and says, on standard error, `what` it was and when it goes.

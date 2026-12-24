@@ -1329,7 +1329,7 @@ fn oversized_content_rejected() {
         CoreError::InvalidInput("item is too large")
     );
     // The largest accepted item still round-trips.
-    let mut largest = note("");
+    let mut largest = note("t");
     let overhead = encode_item(&largest).len();
     largest.notes = secret(&"y".repeat(MAX_ITEM_PLAINTEXT - overhead - 2));
     assert!(encode_item(&largest).len() <= MAX_ITEM_PLAINTEXT);

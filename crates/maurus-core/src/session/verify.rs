@@ -11,8 +11,8 @@ use super::meta::VaultMeta;
 use super::{KeyCache, MAX_SEALED_CONTENT, MAX_SEALED_META, Me, SEALED_ITEM_KEY_LEN};
 use crate::vault_log::ItemState;
 use crate::{
-    CoreError, ItemId, ItemRow, Level, LogEntry, Tx, VaultId, VaultRow, VerifiedLog, WrapRow,
-    item_hash, verify_chain,
+    CoreError, EntryBody, ItemId, ItemRow, Level, LogEntry, Tx, VaultId, VaultRow, VerifiedLog,
+    WrapRow, item_hash, verify_chain,
 };
 
 /// A vault that passed every check, as of one transaction.
@@ -327,21 +327,52 @@ pub(super) fn append(
     tx: &Tx<'_>,
     me: &Me<'_>,
     vault: &VerifiedVault,
-    body: crate::EntryBody,
+    body: EntryBody,
 ) -> Result<(), CoreError> {
-    let entry = LogEntry::new_signed(vault.entries.last(), vault.id(), body, me.id, me.keys);
+    append_all(tx, me, Log::Of(vault), vec![body])
+}
+
+/// The log that [`append_all`] adds to. Only a whole, verified one can be named.
+pub(super) enum Log<'a> {
+    /// Of a vault made in this transaction, which has no entries yet. If the
+    /// store has some after all, adding the first one fails.
+    New(VaultId),
+    /// Of a vault verified in this transaction.
+    Of(&'a VerifiedVault),
+}
+
+/// [`append`] for any number of entries, which are verified together, once.
+/// Without entries to add, nothing is written.
+pub(super) fn append_all(
+    tx: &Tx<'_>,
+    me: &Me<'_>,
+    log: Log<'_>,
+    bodies: Vec<EntryBody>,
+) -> Result<(), CoreError> {
+    if bodies.is_empty() {
+        return Ok(());
+    }
+    let (vault_id, verified) = match log {
+        Log::New(id) => (id, &[][..]),
+        Log::Of(vault) => (vault.id(), &vault.entries[..]),
+    };
+    let mut extended = Vec::with_capacity(verified.len() + bodies.len());
+    extended.extend_from_slice(verified);
+    for body in bodies {
+        let entry = LogEntry::new_signed(extended.last(), vault_id, body, me.id, me.keys);
+        extended.push(entry);
+    }
     // A write this client would refuse to read must never be stored.
-    let mut extended = vault.entries.clone();
-    extended.push(entry);
     let log = verify_chain(
         &extended,
-        vault.id(),
+        vault_id,
         |author| (*author == me.id).then(|| me.public.clone()),
         |entry, _| entry.author == me.id,
     )?;
-    let entry = extended.last().expect("just pushed");
-    tx.append_log(vault.id(), entry.seq, &entry.to_bytes())?;
-    tx.put_head(vault.id(), log.len(), log.head_hash())
+    for entry in &extended[verified.len()..] {
+        tx.append_log(vault_id, entry.seq, &entry.to_bytes())?;
+    }
+    tx.put_head(vault_id, log.len(), log.head_hash())
 }
 
 #[cfg(test)]

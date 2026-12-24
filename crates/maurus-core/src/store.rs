@@ -304,6 +304,18 @@ impl Store {
         Ok(value)
     }
 
+    /// Lets the database grow by `more` pages of 4 KiB, after which it is full.
+    #[cfg(test)]
+    pub(crate) fn limit_pages(&self, more: i64) {
+        let pages: i64 = self
+            .conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        self.conn
+            .pragma_update_and_check(None, "max_page_count", pages + more, |_| Ok(()))
+            .unwrap();
+    }
+
     /// Copies everything in the write-ahead log into the database file and
     /// truncates the log to zero bytes, so old pages (such as superseded
     /// sealed keys) do not linger in it.

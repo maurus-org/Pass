@@ -611,6 +611,11 @@ pub fn verify_chain(
     lookup: impl Fn(&AccountId) -> Option<PublicIdentity>,
     may_author: impl Fn(&LogEntry, &LogState) -> bool,
 ) -> Result<VerifiedLog, CoreError> {
+    #[cfg(test)]
+    VERIFIED.with(|verified| {
+        let (logs, all) = verified.get();
+        verified.set((logs + 1, all + entries.len()));
+    });
     if entries.is_empty() {
         return Err(CoreError::Integrity("empty vault log"));
     }
@@ -654,6 +659,14 @@ pub fn verify_chain(
         state,
         hashes,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many logs [`verify_chain`] was given on this thread, and how many
+    /// entries in all.
+    pub(crate) static VERIFIED: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
 }
 
 /// Checks one entry body against the state so far and applies it.

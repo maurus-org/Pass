@@ -25,6 +25,7 @@ sha1.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 totp-rs.workspace = true
+unicode-normalization.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

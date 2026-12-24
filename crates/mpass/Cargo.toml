@@ -20,6 +20,7 @@ maurus-core.workspace = true
 # `stdio` replaces standard output, `time` has a clock that runs in suspend.
 rustix = { workspace = true, features = ["event", "stdio", "termios", "time"] }
 unicode-normalization.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 expectrl.workspace = true

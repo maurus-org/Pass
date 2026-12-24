@@ -5,14 +5,17 @@ use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use maurus_core::{CoreError, Session, export_encrypted, export_plaintext};
+use maurus_core::{
+    CoreError, ExportObstacle, Session, export_encrypted, export_obstacle, export_plaintext,
+};
 use rustix::fs::{Access, access};
 
-use super::{again, exists, tell, tell_or_warn, unlock};
+use super::item::find;
+use super::{again, exists, name_entry, tell, tell_or_warn, unlock};
 use crate::cli::ExportArgs;
 use crate::error::CliError;
 use crate::prompt::{prompt_line, prompt_new_password, uninterrupted};
-use crate::render::{Piece, Safe, safe};
+use crate::render::{Piece, Safe, safe, short_id};
 
 const PHRASE: &str = "I understand this file is not encrypted";
 
@@ -34,14 +37,19 @@ fn encrypted(path: &Path) -> Result<(), CliError> {
     tell_or_warn(&[
         &"Wrote ",
         &shown(path),
-        &". Only its passphrase opens it: keep that safe. mpass cannot read this file back yet; \
-          `mpass export --help` tells how to make a backup that can be restored.",
+        &". Only its passphrase opens it: keep that safe. `mpass import FILE` reads it back, on \
+          a new computer after `mpass init`. That is then a new account; `mpass export --help` \
+          tells how to make a backup that keeps this one.",
     ]);
     Ok(())
 }
 
 /// Asks for a passphrase and makes the content of the file.
 fn seal(session: &mut Session) -> Result<Vec<u8>, CliError> {
+    // Not after the user has thought of a passphrase.
+    if let Some(obstacle) = export_obstacle(session)? {
+        return Err(too_much(session, &obstacle)?);
+    }
     tell(&[
         &"Choose a passphrase for the file. `mpass gen --words 6` makes a good one. Do not use a \
           master password for it: not this one, nor an earlier or later one.",
@@ -55,9 +63,28 @@ fn seal(session: &mut Session) -> Result<Vec<u8>, CliError> {
                 "the master password was changed by another mpass meanwhile. Run the export again."
                     .to_owned(),
             ),
-            error => error.into(),
+            // Only if another mpass has added to the vaults since.
+            error => name_entry(error),
         })
     })
+}
+
+/// Why there can be no encrypted export, and what to do instead.
+fn too_much(session: &mut Session, obstacle: &ExportObstacle) -> Result<CliError, CliError> {
+    const INSTEAD: &str = "make a backup of the whole data directory instead: `mpass export \
+                           --help` tells how.";
+    let reason = obstacle.reason;
+    Ok(CliError::Usage(match obstacle.item {
+        Some(id) => {
+            let label = find(session, &id.to_string())?.label.line();
+            format!(
+                "{}: {reason}. Change it with `mpass edit {}`, or {INSTEAD}",
+                label.text(),
+                short_id(&id).text()
+            )
+        }
+        None => format!("{reason}. To save everything, {INSTEAD}"),
+    }))
 }
 
 fn plaintext(path: &Path) -> Result<(), CliError> {
@@ -145,7 +172,7 @@ fn open_folder(path: &Path) -> Result<File, CliError> {
         })
 }
 
-fn io_error(path: &Path, error: &io::Error) -> CliError {
+pub fn io_error(path: &Path, error: &io::Error) -> CliError {
     CliError::Io(format!("{}: {}", path.display(), error.kind()))
 }
 
@@ -246,7 +273,7 @@ fn undo(file: &File, path: &Path) -> &'static str {
 }
 
 /// The path, for a message.
-fn shown(path: &Path) -> Safe {
+pub fn shown(path: &Path) -> Safe {
     safe(&path.to_string_lossy())
 }
 
@@ -320,6 +347,42 @@ mod tests {
             return;
         }
         test_child::run_unprivileged(name);
+    }
+
+    /// Such an item can only come from an earlier version, so there is no way to
+    /// make one here.
+    #[test]
+    fn item_over_a_limit_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = maurus_core::DataDir {
+            root: tmp.path().join("data"),
+        };
+        let password = maurus_core::SecretString::from("pw");
+        let (mut session, _) =
+            Session::init(&dir, &password, maurus_core::KdfParams::MINIMUM).unwrap();
+        let vault = session.list_vaults().unwrap()[0].0;
+        let item = maurus_core::ItemV1 {
+            title: "Bank\u{1b}".into(),
+            kind: maurus_core::ItemKind::Note,
+            notes: String::from("SECRET").into(),
+            fields: vec![],
+        };
+        let id = session.add_item(vault, &item).unwrap();
+        let obstacle = ExportObstacle {
+            reason: "an item can have at most 200 custom fields",
+            item: Some(id),
+        };
+        let error = nothing_written(too_much(&mut session, &obstacle).unwrap());
+        let id = &id.to_string()[..8];
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Nothing was written. Reason: {id} “Bank\\u{{1b}}” (vault “Personal”): an item can \
+                 have at most 200 custom fields. Change it with `mpass edit {id}`, or make a \
+                 backup of the whole data directory instead: `mpass export --help` tells how."
+            )
+        );
+        assert_eq!(error.exit_code(), 1);
     }
 
     #[test]

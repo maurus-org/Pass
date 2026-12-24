@@ -5,10 +5,15 @@ use maurus_core::{CoreError, Session, VaultId, check_vault_name};
 use super::{confirm, not_empty, unlock};
 use crate::cli::VaultCommand;
 use crate::error::CliError;
-use crate::render::{Label, Piece, join, print, safe, say, short_id, short_quoted};
+use crate::render::{
+    Label, Piece, Row, SHORT, join, output_width, print, print_row, say, short_id, short_quoted,
+};
 
 /// The shortest id prefix accepted, in hexadecimal digits.
 const MIN_ID_PREFIX: usize = 4;
+/// Columns of a line of `vault list` that are not for the name: 8 digits, two
+/// spaces, and the “…” of a name that was cut, which can take two.
+const BESIDE_NAME: usize = 12;
 
 pub fn run(command: VaultCommand) -> Result<(), CliError> {
     // Before the password.
@@ -28,8 +33,13 @@ pub fn run(command: VaultCommand) -> Result<(), CliError> {
             if vaults.is_empty() {
                 print(&[&"No vaults. Create one with `mpass vault create NAME`."])?;
             }
+            // Shorter on a narrow terminal, so that the end of the name is not cut
+            // off: it can say that the vault was imported.
+            let room = output_width().map_or(SHORT, |width| {
+                width.saturating_sub(BESIDE_NAME).clamp(16, SHORT)
+            });
             for (id, name) in &vaults {
-                print(&[&short_id(id), &"  ", &safe(name)])?;
+                print_row(&Row::vault(id, name, room))?;
             }
         }
         VaultCommand::Create { name } => {

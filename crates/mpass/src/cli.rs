@@ -15,7 +15,17 @@ Names given as arguments, such as the title of an item, can be seen by other
 users of this machine while the command runs (in the process list). The id
 prefix that `mpass list` shows works in place of a title and gives nothing away.
 
-Everything else, passwords above all, is asked for on the terminal.";
+Everything else, passwords above all, is asked for on the terminal.
+
+In what is shown of your items, characters that could deceive you, such as curly
+quotes, repeated spaces and invisible characters, are written as \\u{...}.";
+
+const LIST: &str = "\
+On a terminal, every item takes one line, and … marks a text that was cut: `mpass
+show` gives it whole. In a file or a pipe, nothing is cut.
+
+Characters that could deceive you, such as curly quotes, repeated spaces and
+invisible characters, are written as \\u{...}.";
 
 const PASSWD: &str = "\
 Your vaults, items, Secret Key and account keys stay the same; the keys are only
@@ -38,15 +48,39 @@ An encrypted export is protected by its passphrase alone. `mpass gen --words 6`
 makes a good one. Do not use a master password for it, neither the present one,
 which is refused, nor an earlier or future one.
 
-This is not a backup you can restore: there is no command yet that reads an
-export back. To make a backup, copy the WHOLE data directory while mpass is not
-running, and restore it into an empty directory that only you can open (chmod
-700). If it is open to others, mpass refuses it and prints the command to run.
-The data directory is $MPASS_DATA_DIR if that is set, else
+`mpass import FILE` reads an encrypted export back, but not a plaintext one. To
+move to a new computer: `mpass init` there, then `mpass import FILE`. That is a
+new account, with a new Secret Key.
+
+An encrypted export has limits: 64 MiB, 1,000 vaults, 100,000 items, and
+1,000,000 custom fields and web addresses. A backup has none.
+
+To make a backup that keeps the same account, copy the WHOLE data directory while
+mpass is not running, and restore it into an empty directory that only you can
+open (chmod 700). If it is open to others, mpass refuses it and prints the
+command to run. The data directory is $MPASS_DATA_DIR if that is set, else
 $XDG_DATA_HOME/maurus-pass, else ~/.local/share/maurus-pass. A copy of only
 vault.db and secret-key can lack changes that are still in vault.db-wal, and
 restoring next to a vault.db-wal that was left there can apply the wrong ones.
 Such a copy holds your Secret Key, so only your master password protects it.";
+
+const IMPORT: &str = "\
+FILE is one that `mpass export --encrypted FILE` made, on this computer or
+another. mpass asks for the passphrase of the file, shows what it would add, and
+asks before it adds anything. Everything is added, or nothing.
+
+Nothing that you have is changed. Every vault in the file becomes a new vault. If
+you already have items, all of them are called \"NAME (imported)\". If you have
+none, as after `mpass init`, they keep their names, and one called like an empty
+vault that you have goes into that. Importing a file again makes a second copy.
+
+Whoever made the file chose everything in it. Import only files you made or
+trust: a login in it could have the title of one of yours, but the web address
+and password of someone else.
+
+To restore on a new computer: `mpass init`, then `mpass import FILE`. That is a
+new account, with a new Secret Key. `mpass export --help` tells how to make a
+backup that keeps the same account.";
 
 const CLIPBOARD: &str = "\
 With --copy, the clipboard is cleared after 30 seconds if it still holds the
@@ -89,7 +123,9 @@ pub enum Command {
     /// Add a login or a note
     #[command(subcommand, arg_required_else_help = false)]
     Add(AddCommand),
-    /// List items: id prefix, title, username and web addresses
+    /// List items: id prefix, vault (if there are several), title, username and
+    /// web addresses
+    #[command(after_help = LIST)]
     List {
         /// Only items with this text in the title, username or an address
         query: Option<String>,
@@ -140,6 +176,12 @@ pub enum Command {
     /// Write all items to a file, encrypted or as plain text
     #[command(after_help = EXPORT)]
     Export(ExportArgs),
+    /// Add the vaults of an encrypted export
+    #[command(after_help = IMPORT)]
+    Import {
+        /// The file that `mpass export --encrypted FILE` made
+        file: PathBuf,
+    },
     /// Holds the clipboard for a `--copy` that has ended; see `clipboard`
     #[command(name = clipboard::SERVE, hide = true)]
     ClipServe { seconds: u32 },

@@ -41,6 +41,7 @@ use maurus_crypto::{AccountKeys, PublicIdentity, VaultKey};
 use zeroize::{Zeroize, Zeroizing};
 
 pub use account::PasswordChanged;
+pub(crate) use meta::MAX_NAME_LEN;
 pub use meta::check_vault_name;
 
 use crate::{AccountId, AccountRow, DataDir, ItemId, ItemV1, Store, VaultId};
@@ -50,6 +51,8 @@ use crate::{AccountId, AccountRow, DataDir, ItemId, ItemV1, Store, VaultId};
 /// sealed size of such an item is refused on read before it is hashed or
 /// decrypted.
 pub const MAX_ITEM_PLAINTEXT: usize = 1024 * 1024;
+/// Said of an item larger than [`MAX_ITEM_PLAINTEXT`].
+pub(crate) const ITEM_TOO_LARGE: &str = "item is too large";
 
 /// XChaCha20-Poly1305 nonce and tag around every sealed value.
 pub(crate) const SEAL_OVERHEAD: usize = 24 + 16;
@@ -131,6 +134,12 @@ impl Session {
     /// failed change. Returns whether it worked.
     fn truncate_wal(&mut self) -> bool {
         self.store.checkpoint().is_ok()
+    }
+
+    /// [`Store::limit_pages`].
+    #[cfg(test)]
+    pub(crate) fn limit_pages(&self, more: i64) {
+        self.store.limit_pages(more);
     }
 
     /// Splits the session into the store, the cache and the account, so a

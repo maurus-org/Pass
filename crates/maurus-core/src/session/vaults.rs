@@ -3,12 +3,15 @@
 use maurus_crypto::{Grant, VaultKey, seal_vault_meta, sign_grant};
 use sha2::{Digest, Sha256};
 
+use super::items::{insert_item, open_item};
 use super::meta::{VaultMeta, check_vault_name, same_name};
-use super::verify::{VerifiedVault, append, load_vault, require_vault_rows, vault_key};
-use super::{KeyCache, Me, Session, StoredVault};
-use crate::{
-    CoreError, EntryBody, Id, Level, LogEntry, Store, Tx, VaultId, VaultRow, WrapRow, verify_chain,
+use super::verify::{
+    Log, VerifiedVault, append, append_all, load_vault, require_vault_rows, vault_key,
 };
+use super::{KeyCache, Me, Session, StoredVault};
+use crate::export::Totals;
+use crate::import::PlannedVault;
+use crate::{CoreError, EntryBody, Id, ItemV1, Level, Store, Tx, VaultId, VaultRow, WrapRow};
 
 /// The name of the vault `init` creates.
 pub(super) const DEFAULT_VAULT: &str = "Personal";
@@ -131,6 +134,131 @@ impl Session {
     }
 }
 
+/// One vault, as an import found it. The head covers everything else in it.
+#[derive(PartialEq, Eq)]
+pub(crate) struct VaultState {
+    pub id: VaultId,
+    pub name: String,
+    pub deleted: bool,
+    /// The length of its log, and the hash of the last entry.
+    head: (u64, [u8; 32]),
+}
+
+impl VaultState {
+    fn of(vault: &VerifiedVault) -> Self {
+        Self {
+            id: vault.id(),
+            name: vault.meta.name.clone(),
+            deleted: vault.meta.deleted,
+            head: (vault.log.len(), *vault.log.head_hash()),
+        }
+    }
+}
+
+/// What an import depends on, all read in one transaction.
+pub(crate) struct Present {
+    /// Every vault, deleted ones included, in order of their ids.
+    pub vaults: Vec<VaultState>,
+    /// The titles of all live items.
+    pub titles: Vec<String>,
+    /// What an export of the live vaults would hold.
+    pub totals: Totals,
+}
+
+impl Session {
+    /// The vaults and titles there are, after everything was verified.
+    ///
+    /// # Errors
+    /// [`CoreError::Integrity`] if any vault fails verification or any item
+    /// does not decrypt; [`CoreError::Busy`]; [`CoreError::Io`].
+    pub(crate) fn present(&mut self) -> Result<Present, CoreError> {
+        let (store, cache, me) = self.parts();
+        store.tx(|tx| {
+            let vaults = all_vaults(tx, &me, cache)?;
+            let mut titles = Vec::new();
+            let mut totals = Totals::default();
+            // A deleted one has no live items.
+            for vault in vaults.iter().filter(|vault| !vault.meta.deleted) {
+                let before = titles.len();
+                for row in vault.live_items() {
+                    let item = open_item(cache, vault, row)?;
+                    totals.add_item(&item);
+                    titles.push(item.title);
+                }
+                totals.add_vault(&vault.meta.name, titles.len() - before);
+            }
+            Ok(Present {
+                vaults: vaults.iter().map(VaultState::of).collect(),
+                titles,
+                totals,
+            })
+        })
+    }
+
+    /// Stores `planned` in one transaction, if the vaults are still those of
+    /// `state`. The names and items must have been checked for that state.
+    ///
+    /// Nothing existing is changed: a vault that is filled only gets new items.
+    /// The existing vaults are verified once, before anything is written, and
+    /// each log that is written once, with all its new entries.
+    ///
+    /// # Errors
+    /// [`CoreError::Changed`] if the state is another one; else as
+    /// [`Session::add_item`].
+    pub(crate) fn write_vaults(
+        &mut self,
+        state: &[VaultState],
+        planned: &[PlannedVault],
+    ) -> Result<(), CoreError> {
+        let (store, cache, me) = self.parts();
+        let keys = store.tx(|tx| {
+            // In order of their ids.
+            let present = all_vaults(tx, &me, cache)?;
+            let found: Vec<VaultState> = present.iter().map(VaultState::of).collect();
+            if found != state {
+                return Err(CoreError::Changed);
+            }
+            let mut keys = Vec::new();
+            for plan in planned {
+                if let Some(id) = plan.fills_existing {
+                    let vault = present
+                        .binary_search_by_key(&id, |vault| vault.id())
+                        .map(|at| &present[at])
+                        .map_err(|_| CoreError::Changed)?;
+                    let version = vault.log.latest_key_version();
+                    let key = vault_key(cache, id, version, &vault.log)?;
+                    let bodies = insert_items(tx, &me, id, version, key, &plan.items)?;
+                    append_all(tx, &me, Log::Of(vault), bodies)?;
+                } else {
+                    let mut new = insert_vault(tx, &me, &plan.new_name)?;
+                    new.bodies
+                        .extend(insert_items(tx, &me, new.id, 1, &new.key, &plan.items)?);
+                    append_all(tx, &me, Log::New(new.id), new.bodies)?;
+                    keys.push(((new.id, 1), new.key));
+                }
+            }
+            Ok(keys)
+        })?;
+        cache.0.extend(keys);
+        Ok(())
+    }
+}
+
+/// [`insert_item`] for each of `items`: their log entries.
+fn insert_items(
+    tx: &Tx<'_>,
+    me: &Me<'_>,
+    vault: VaultId,
+    key_version: u32,
+    key: &VaultKey,
+    items: &[ItemV1],
+) -> Result<Vec<EntryBody>, CoreError> {
+    items
+        .iter()
+        .map(|item| Ok(insert_item(tx, me, vault, key_version, key, item)?.1))
+        .collect()
+}
+
 /// [`Session::create_vault`] on parts, so `init` can use it before the
 /// session exists.
 pub(super) fn create_vault_in(
@@ -142,87 +270,90 @@ pub(super) fn create_vault_in(
     check_vault_name(name)?;
     let (vault_id, key) = store.tx(|tx| {
         ensure_unique(tx, me, cache, name, None)?;
-        let vault_id = Id::random();
-        if tx.get_vault(vault_id)?.is_some() || !tx.load_log(vault_id)?.is_empty() {
-            return Err(CoreError::Integrity("vault id is already in use"));
-        }
-
-        let key = VaultKey::generate(vault_id.0, 1);
-        let commitment = key.commitment();
-        let wrapped = key.wrap_for(&me.id.0, me.public)?;
-        let level = Level::Manage;
-        let signature = sign_grant(
-            me.keys,
-            &Grant {
-                vault_id: &vault_id.0,
-                version: 1,
-                member_id: &me.id.0,
-                recipient: me.public,
-                level: level.as_u8(),
-                commitment: &commitment,
-                wrapped: &wrapped,
-            },
-        );
-
-        let meta = VaultMeta {
-            name: name.to_owned(),
-            deleted: false,
-        };
-        let sealed_meta = seal_vault_meta(&key, &meta.encode());
-        let first = LogEntry::new_signed(
-            None,
-            vault_id,
-            EntryBody::KeyVersion {
-                version: 1,
-                commitment,
-            },
-            me.id,
-            me.keys,
-        );
-        let second = LogEntry::new_signed(
-            Some(&first),
-            vault_id,
-            EntryBody::Meta {
-                revision: 1,
-                key_version: 1,
-                meta_hash: Sha256::digest(&sealed_meta).into(),
-            },
-            me.id,
-            me.keys,
-        );
-        let entries = [first, second];
-        let log = verify_chain(
-            &entries,
-            vault_id,
-            |author| (*author == me.id).then(|| me.public.clone()),
-            |entry, _| entry.author == me.id,
-        )?;
-
-        tx.put_vault(&VaultRow {
-            id: vault_id,
-            sealed_meta,
-            current_key_version: 1,
-            deleted: false,
-        })?;
-        tx.put_wrap(&WrapRow {
-            vault_id,
-            key_version: 1,
-            member_id: me.id,
-            recipient_x25519: me.public.x25519,
-            level,
-            commitment,
-            wrapped,
-            signer_id: me.id,
-            signature,
-        })?;
-        for entry in &entries {
-            tx.append_log(vault_id, entry.seq, &entry.to_bytes())?;
-        }
-        tx.put_head(vault_id, log.len(), log.head_hash())?;
-        Ok((vault_id, key))
+        let new = insert_vault(tx, me, name)?;
+        append_all(tx, me, Log::New(new.id), new.bodies)?;
+        Ok((new.id, new.key))
     })?;
     cache.0.insert((vault_id, 1), key);
     Ok(vault_id)
+}
+
+/// A vault whose rows were stored, but not yet its log.
+struct NewVault {
+    id: VaultId,
+    /// Version 1.
+    key: VaultKey,
+    /// The first entries of its log: the key's commitment and the name.
+    bodies: Vec<EntryBody>,
+}
+
+/// Stores the row and the key grant of a new vault. The caller has made sure
+/// that no other has the name, and must add the log entries in the same
+/// transaction with [`append_all`], alone or with those of items.
+fn insert_vault(tx: &Tx<'_>, me: &Me<'_>, name: &str) -> Result<NewVault, CoreError> {
+    check_vault_name(name)?;
+    let vault_id = Id::random();
+    // `put_vault` would replace it.
+    if tx.get_vault(vault_id)?.is_some() || !tx.load_log(vault_id)?.is_empty() {
+        return Err(CoreError::Integrity("vault id is already in use"));
+    }
+
+    let key = VaultKey::generate(vault_id.0, 1);
+    let commitment = key.commitment();
+    let wrapped = key.wrap_for(&me.id.0, me.public)?;
+    let level = Level::Manage;
+    let signature = sign_grant(
+        me.keys,
+        &Grant {
+            vault_id: &vault_id.0,
+            version: 1,
+            member_id: &me.id.0,
+            recipient: me.public,
+            level: level.as_u8(),
+            commitment: &commitment,
+            wrapped: &wrapped,
+        },
+    );
+
+    let meta = VaultMeta {
+        name: name.to_owned(),
+        deleted: false,
+    };
+    let sealed_meta = seal_vault_meta(&key, &meta.encode());
+    let bodies = vec![
+        EntryBody::KeyVersion {
+            version: 1,
+            commitment,
+        },
+        EntryBody::Meta {
+            revision: 1,
+            key_version: 1,
+            meta_hash: Sha256::digest(&sealed_meta).into(),
+        },
+    ];
+
+    tx.put_vault(&VaultRow {
+        id: vault_id,
+        sealed_meta,
+        current_key_version: 1,
+        deleted: false,
+    })?;
+    tx.put_wrap(&WrapRow {
+        vault_id,
+        key_version: 1,
+        member_id: me.id,
+        recipient_x25519: me.public.x25519,
+        level,
+        commitment,
+        wrapped,
+        signer_id: me.id,
+        signature,
+    })?;
+    Ok(NewVault {
+        id: vault_id,
+        key,
+        bodies,
+    })
 }
 
 /// Every vault, verified, deleted ones included. Fails if a vault that other

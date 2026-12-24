@@ -130,7 +130,8 @@ does not provide these protections yet.
     it, except where another program has taken it over: there it stays.
   - Copying the same value again within the 30 seconds does not extend them. If
     something else is copied in the instant between the last check and the
-    clearing, it is cleared instead.
+    clearing, it is cleared instead. A value that is copied again in the second
+    after it was cleared may be cleared at once.
   - The library that talks to the display server (`arboard`) keeps copies that are
     not wiped. They go when the helper ends. Once it has started, other programs of
     the same user cannot read the helper's memory; root can.
@@ -143,7 +144,16 @@ does not provide these protections yet.
   secret, but item titles, vault names and search words given as arguments are
   visible. An id prefix in place of a title reveals nothing.
 - Everything shown from a vault has control, text-direction and invisible
-  characters escaped. Letters that merely look alike are not marked.
+  characters escaped. Letters that merely look alike are not marked. In titles,
+  user names and the names of vaults and fields, “ and ” are escaped too, as are
+  spaces at the ends and repeated ones, so that they cannot imitate columns.
+  Where several items or vaults are listed on a terminal, each line is cut to its
+  width, so that none can wrap and draw what looks like another. The terminal is
+  also told not to wrap these lines, in case it shows a character wider than
+  `mpass` expects, unless `TERM` is unset or `dumb`. `mpass` cannot prevent
+  wrapping if the window is made narrower afterwards. Output to a file or a pipe
+  is not cut: a pager that wraps lines can still show the rest of one as a line of its
+  own.
 - Control characters inside pasted text act as if they had been typed: Ctrl-D ends
   notes, Ctrl-C cancels, and the rest of the paste can then go to whatever reads
   the terminal next, such as the shell. Many terminals filter them; `mpass`
@@ -170,6 +180,37 @@ does not provide these protections yet.
 - An export wipes its buffers and all passwords, notes, TOTP secrets and field
   values from memory. As in every other command, titles, user names, addresses
   and the names of fields and vaults are not wiped.
+- `mpass import FILE` reads an encrypted export back. Whoever made the file knows
+  its passphrase, so that it opens proves nothing about them, and they chose
+  everything in it: a login can have the title of one of yours, but the address
+  and password of someone else. Import only files you made or trust. What `mpass`
+  does about it:
+  - The size of the file and the numbers of vaults, items, fields and addresses
+    are limited, and checked before they are built in memory. No file can ask for
+    a more expensive key derivation than the one `mpass export` uses.
+  - The whole file is refused for a single item with an empty title, an unnamed
+    custom field, a line break anywhere but in its notes or TOTP secret, an
+    invalid TOTP secret, or more than an item can hold (200 custom fields, 100
+    addresses, 1 MiB), and for a vault name that `mpass vault create` would refuse
+    (empty, over 256 bytes, space at either end, control or text-direction
+    characters). All other text is accepted, however hostile, and escaped
+    wherever it is shown.
+  - Everything is imported or nothing, always as new items, and no existing item
+    or vault name is changed. If the account has items, every imported vault is
+    marked "(imported)". If it has none, vaults keep their names, and one called
+    like an existing empty vault fills it.
+  - It shows what would be added and asks first, and warns of imported titles that
+    a command could find in place of yours. That search is limited; if it could
+    not compare all titles, it says so, but it always finds equal ones, whatever
+    their case and spaces. Letters
+    that merely look alike are not noticed. An exact copy of one of your items
+    differs only in its id and its vault, which `mpass list` shows if there are
+    several vaults.
+- An import wipes the content of the file, passwords, notes, TOTP secrets and field
+  values from memory. Vault names, titles and user names, as well as addresses and
+  field names, are not wiped after decoding.
+- Restoring an export on a new computer makes a new account with a new Secret Key.
+  Only a backup of the whole data directory keeps the same account.
 - A new master password or export passphrase needs 12 characters and is checked
   against a list of 29,951 common ones of that length. This does not measure
   strength: many weak passwords are not on the list.

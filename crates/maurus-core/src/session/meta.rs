@@ -11,7 +11,7 @@ use crate::CoreError;
 
 const META_V1: u8 = 0x01;
 /// The longest vault name, in bytes.
-const MAX_NAME_LEN: usize = 256;
+pub(crate) const MAX_NAME_LEN: usize = 256;
 
 /// A vault's name and whether it is deleted.
 pub(super) struct VaultMeta {

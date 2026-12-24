@@ -19,8 +19,9 @@ use expectrl::process::unix::WaitStatus;
 use expectrl::session::OsSession;
 use maurus_core::{
     CustomField, DataDir, ItemKind, ItemV1, KdfParams, SecretKey, SecretString, Session, Store,
-    VaultId, Zeroizing, decrypt_export, encode_item, totp_now,
+    VaultId, Zeroizing, decrypt_export, encode_item, export_encrypted, totp_now,
 };
+use unicode_width::UnicodeWidthChar;
 
 const MPASS: &str = env!("CARGO_BIN_EXE_mpass");
 const PASSWORD: &str = "correct horse battery";
@@ -83,7 +84,11 @@ impl Home {
 
     fn command(&self, program: impl AsRef<OsStr>, args: &[&str]) -> Command {
         let mut command = Command::new(program);
-        command.args(args).env("MPASS_DATA_DIR", self.root());
+        command
+            .args(args)
+            .env("MPASS_DATA_DIR", self.root())
+            // The codes around the rows of a list have a test of their own.
+            .env("TERM", "dumb");
         command
     }
 
@@ -130,9 +135,20 @@ struct Term {
 }
 
 impl Term {
+    /// Wide enough that no row of a list is cut.
     fn start(command: Command) -> Self {
+        Self::start_with(command, 500)
+    }
+
+    /// `width` is that of the terminal, in columns.
+    fn start_with(command: Command, width: u16) -> Self {
+        let mut session = OsSession::spawn(command).unwrap();
+        session
+            .get_process_mut()
+            .set_window_size(width, 24)
+            .unwrap();
         Self {
-            session: OsSession::spawn(command).unwrap(),
+            session,
             seen: Vec::new(),
             at: 0,
         }
@@ -639,15 +655,16 @@ fn e2e_show_masks_every_secret_without_reveal() {
 
 #[test]
 fn e2e_hostile_title_is_escaped() {
-    const HOSTILE: &str = "Bank\u{1b}]52;c;ZXZpbA==\u{7}\r\u{202e}knaB\u{200b}\u{8}";
-    const ESCAPED: &str = r"Bank\u{1b}]52;c;ZXZpbA==\u{7}\u{d}\u{202e}knaB\u{200b}\u{8}";
+    const HOSTILE: &str = "Bank\u{1b}]52;c;ZXZpbA==\u{7}\u{202e}knaB\u{200b}\u{8}";
+    const ESCAPED: &str = r"Bank\u{1b}]52;c;ZXZpbA==\u{7}\u{202e}knaB\u{200b}\u{8}";
     let hostile = ItemV1 {
         title: HOSTILE.to_owned(),
         kind: ItemKind::Login {
             username: HOSTILE.to_owned(),
             password: secret(HOSTILE),
             urls: vec![HOSTILE.to_owned()],
-            totp: Some(secret(HOSTILE)),
+            // As hostile as a valid one can be.
+            totp: Some(secret(&format!("otpauth://totp/{HOSTILE}?secret={TOTP}"))),
         },
         notes: secret(&format!("one\n{HOSTILE}")),
         fields: vec![
@@ -676,8 +693,6 @@ fn e2e_hostile_title_is_escaped() {
         assert!(!shown.replace("\r\n", "\n").contains('\r'), "{shown:?}");
         assert_eq!(shown.matches(ESCAPED).count(), times, "{shown:?}");
     };
-    // How the title starts where an item is only mentioned.
-    const CUT: &str = r"“Bank\u{1b}]52;c;ZXZpbA==\u{7}\u{d}…” [shortened]";
     // Title, user name and address of each.
     check(&home.ok(&["list"]), 9);
     // Those, two field names and one value.
@@ -696,14 +711,12 @@ fn e2e_hostile_title_is_escaped() {
 
     let (code, shown) = home.run(&["show", "Bank"]);
     assert_eq!(code, 5);
-    check(&shown, 0);
-    // Two titles, and three user names.
-    assert_eq!(shown.matches(CUT).count(), 5, "{shown}");
+    // The titles and the user names of all three.
+    check(&shown, 6);
     let (code, shown) = home.run(&["rm", "Bank"]);
     assert_eq!(code, 5);
-    check(&shown, 0);
-    // Two titles, and three user names.
-    assert_eq!(shown.matches(CUT).count(), 5, "{shown}");
+    // The titles and the user names of all three.
+    check(&shown, 6);
 
     let mut term = home.start(&["rm", "only"]);
     term.answers(&[(ASK_PASSWORD, PASSWORD), ("[y/N]", "y")]);
@@ -805,6 +818,7 @@ fn e2e_secret_never_in_argv() {
         (&["totp"], &["--copy", "--help"]),
         (&["passwd"], help),
         (&["export"], &["--encrypted", "--help", "--plaintext"]),
+        (&["import"], help),
     ] {
         let output = home.plain(&[command, &["--help"]].concat());
         let text = String::from_utf8(output.stdout).unwrap();
@@ -832,6 +846,7 @@ fn e2e_secret_never_in_argv() {
             ["list"] => &["[QUERY]"],
             ["show" | "edit" | "rm" | "totp"] => &["<ITEM>"],
             ["get"] => &["<ITEM>", "[FIELD]"],
+            ["import"] => &["<FILE>"],
             _ => &[],
         };
         assert_eq!(found, expected, "{command:?}: {text}");
@@ -862,6 +877,7 @@ fn e2e_secret_never_in_argv() {
             "totp",
             "passwd",
             "export",
+            "import",
             "help"
         ]
     );
@@ -1172,7 +1188,7 @@ fn e2e_vault_rename_and_delete() {
     let (code, shown) = home.run(&["vault", "rename", &personal[..8], "x"]);
     assert_eq!(code, 5, "{shown}");
     assert!(
-        shown.contains(&format!("  {} “Personal”", &personal[..8])),
+        shown.contains(&format!("  {}  Personal\r\n", &personal[..8])),
         "{shown}"
     );
 }
@@ -2042,7 +2058,7 @@ fn e2e_items_of_the_same_title_are_told_apart() {
             .find(|vault| vault.0 == items[n].vault)
             .unwrap();
         let id = items[n].id.to_string();
-        format!("{} “Mail” (“alice”, vault “{}”)", &id[..8], vault.1)
+        format!("{}  “{}”  Mail  alice", &id[..8], vault.1)
     };
     let (code, shown) = home.run(&["rm", "Mail"]);
     assert_eq!(code, 5, "{shown}");
@@ -2109,7 +2125,7 @@ fn e2e_add_names_its_vault() {
     let (code, shown) = home.run(&["add", "note"]);
     assert_eq!(code, 1, "{shown}");
     assert!(shown.contains("none is called “Personal”"), "{shown}");
-    for part in ["“-Y”", "“Home”"] {
+    for part in ["  -Y\r\n", "  Home\r\n"] {
         assert!(shown.contains(part), "{shown}");
     }
 }
@@ -2308,11 +2324,15 @@ fn e2e_export_encrypted() {
     assert!(shown.contains("too short"), "{shown}");
     assert!(shown.contains("this is your master password"), "{shown}");
     assert!(shown.contains(&format!("Wrote {file}.")), "{shown}");
-    assert!(shown.contains("cannot read this file back"), "{shown}");
+    assert!(
+        shown.contains("`mpass import FILE` reads it back"),
+        "{shown}"
+    );
     assert!(!shown.contains("SECRET"), "{shown}");
     assert_eq!(mode(&path), 0o600);
     let bytes = fs::read(&path).unwrap();
-    let vaults = decrypt_export(&bytes, &SecretString::from(PASSPHRASE)).unwrap();
+    let export = decrypt_export(&bytes, &SecretString::from(PASSPHRASE)).unwrap();
+    let vaults = export.vaults();
     assert_eq!(vaults.len(), 1);
     assert_eq!(vaults[0].0, "Personal");
     assert_eq!(vaults[0].1.len(), 1);
@@ -2458,7 +2478,9 @@ fn e2e_export_help_says_how_to_back_up() {
     let help = String::from_utf8(output.stdout).unwrap();
     let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
     for part in [
-        "no command yet that reads an export back",
+        "`mpass import FILE` reads an encrypted export back, but not a plaintext one",
+        "`mpass init` there, then `mpass import FILE`. That is a new account, with a new Secret Key",
+        "An encrypted export has limits: 64 MiB, 1,000 vaults, 100,000 items",
         "copy the WHOLE data directory while mpass is not running",
         "restore it into an empty directory",
         "vault.db-wal",
@@ -2581,6 +2603,1056 @@ fn e2e_export_notices_a_new_master_password() {
 }
 
 /// What the program shows when there is no clipboard.
+const ASK_IMPORT_PASSPHRASE: &str = "Passphrase of the export: ";
+const ASK_IMPORT: &str = "Import? [y/N] ";
+const NOT_IMPORTED: &str = "mpass: Nothing was imported. Reason: ";
+const NOT_OPENED: &str = "Could not open the export: wrong passphrase, or the file is damaged.";
+
+/// An encrypted export of an account that `fill` made, in the directory of
+/// `home`.
+fn export_of(home: &Home, name: &str, fill: impl FnOnce(&mut Session)) -> String {
+    let from = Home::with(fill);
+    export_to(home, name, &mut from.session())
+}
+
+fn export_to(home: &Home, name: &str, session: &mut Session) -> String {
+    let (path, file) = target(home, name);
+    let bytes = export_encrypted(session, &SecretString::from(PASSPHRASE)).unwrap();
+    fs::write(path, bytes).unwrap();
+    file
+}
+
+/// Answers up to the question whether to import.
+fn start_import(home: &Home, file: &str) -> Term {
+    let mut term = home.start(&["import", file]);
+    term.answers(&[
+        (ASK_PASSWORD, PASSWORD),
+        (ASK_IMPORT_PASSPHRASE, PASSPHRASE),
+    ]);
+    term
+}
+
+/// Imports, and returns what was shown.
+fn import(home: &Home, file: &str) -> String {
+    let mut term = start_import(home, file);
+    term.answer(ASK_IMPORT, "y");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    shown
+}
+
+fn vault_names(home: &Home) -> Vec<String> {
+    let vaults = home.session().list_vaults().unwrap();
+    vaults.into_iter().map(|(_, name)| name).collect()
+}
+
+/// The way to a new computer, all through the program.
+#[test]
+fn e2e_export_then_import_on_a_new_account() {
+    let old = Home::with(|session| {
+        add(session, &mail());
+        let work = session.create_vault("Work").unwrap();
+        session.add_item(work, &note("Door")).unwrap();
+    });
+    let new = Home::with(|_| {});
+    let (_, file) = target(&new, "backup");
+    let mut term = old.start(&["export", "--encrypted", &file]);
+    term.answers(&[
+        (ASK_PASSWORD, PASSWORD),
+        (ASK_PASSPHRASE, PASSPHRASE),
+        (AGAIN, PASSPHRASE),
+    ]);
+    assert_eq!(term.finish().0, 0);
+
+    let personal = new.session().list_vaults().unwrap()[0].0.to_string();
+    let mut term = start_import(&new, &file);
+    term.wait_for(ASK_IMPORT);
+    let question = term.shown();
+    for line in [
+        "The import would add:\r\n".to_owned(),
+        format!(
+            "\r\n  1. 1 item to your empty vault {} “Personal”\r\n",
+            &personal[..8]
+        ),
+        "\r\n  2. 1 item to new vault “Work”\r\n".to_owned(),
+        "\r\nIn all: 2 vaults with 2 items. Nothing that you have is changed.\r\n".to_owned(),
+        "\r\nWhoever made this file chose everything in it. Import only files you made or \
+         trust.\r\n"
+            .to_owned(),
+    ] {
+        assert!(question.contains(&line), "{line}: {question}");
+    }
+    assert!(!question.contains("Careful"), "{question}");
+    assert!(!question.contains("After this import"), "{question}");
+    assert!(
+        question.contains(
+            "\r\nAn import cannot be undone in one step. To be safe, answer n and make a backup \
+             of the data directory first: `mpass export --help` tells how.\r\nImport? "
+        ),
+        "{question}"
+    );
+    assert_eq!(new.session().list_items(None, None).unwrap().len(), 0);
+    term.type_in(b"y\n");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    assert!(
+        shown.contains(
+            "\r\nImported 2 vaults with 2 items:\r\n  1. 1 item in vault “Personal”\r\n  \
+             2. 1 item in vault “Work”\r\n"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("\n{file} still holds all of it")),
+        "{shown}"
+    );
+    assert!(shown.contains("makes a second copy"), "{shown}");
+    assert!(!shown.contains("SECRET") && !shown.contains(PASSPHRASE));
+    assert_item(&new, "Mail", &mail());
+    assert_item(&new, "Door", &note("Door"));
+    assert_eq!(vault_names(&new), ["Personal", "Work"]);
+
+    // Again: a second copy, that cannot be mistaken for the first.
+    let shown = import(&new, &file);
+    assert!(
+        shown.contains("to new vault “Work (imported)”, from “Work”\r\n"),
+        "{shown}"
+    );
+    // Afterwards too, it gives the new names and not those in the file.
+    assert!(
+        shown.contains(
+            "\r\nImported 2 vaults with 2 items:\r\n  1. 1 item in vault “Personal (imported)”\r\n  \
+             2. 1 item in vault “Work (imported)”\r\n"
+        ),
+        "{shown}"
+    );
+    assert_eq!(new.session().list_items(None, None).unwrap().len(), 4);
+}
+
+#[test]
+fn imported_personal_is_not_the_default_vault() {
+    let home = with_mail();
+    let personal = home.session().list_vaults().unwrap()[0].0;
+    let file = export_of(&home, "file", |session| add(session, &note("theirs")));
+    import(&home, &file);
+    assert_eq!(vault_names(&home), ["Personal", "Personal (imported)"]);
+    let mut term = home.start(&["add", "note"]);
+    term.answers(&[
+        (ASK_PASSWORD, PASSWORD),
+        ("Title: ", "mine"),
+        (ASK_NOTES, "\x04"),
+        ("Add a custom field? [y/N]", ""),
+    ]);
+    assert_eq!(term.finish().0, 0);
+    let mut session = home.session();
+    let id = session.resolve_item("mine").unwrap();
+    assert_eq!(session.get_item(id).unwrap().vault, personal);
+
+    // Nor is one if the user's own has another name.
+    session.rename_vault(personal, "Mine").unwrap();
+    let mut term = home.start(&["add", "note"]);
+    term.answer(ASK_PASSWORD, PASSWORD);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 1, "{shown}");
+    assert!(shown.contains("none is called “Personal”"), "{shown}");
+}
+
+#[test]
+fn e2e_import_wrong_passphrase() {
+    let home = with_mail();
+    let file = export_of(&home, "file", |_| {});
+    let damaged = target(&home, "damaged").1;
+    let mut bytes = fs::read(&file).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&damaged, &bytes).unwrap();
+    let cut = target(&home, "cut").1;
+    fs::write(&cut, &bytes[..50]).unwrap();
+    for (file, passphrase) in [
+        (&file, "not this one"),
+        // Asked for once, and with no rule about its strength.
+        (&file, ""),
+        (&damaged, PASSPHRASE),
+        (&cut, PASSPHRASE),
+    ] {
+        let mut term = home.start(&["import", file]);
+        term.answers(&[
+            (ASK_PASSWORD, PASSWORD),
+            (ASK_IMPORT_PASSPHRASE, passphrase),
+        ]);
+        let (code, shown) = term.finish();
+        assert_eq!(code, 1, "{shown}");
+        assert!(
+            shown.ends_with(&format!("\n{NOT_IMPORTED}{NOT_OPENED}\r\n")),
+            "{shown}"
+        );
+    }
+    // The master password is another matter.
+    let mut term = home.start(&["import", &file]);
+    term.answer(ASK_PASSWORD, PASSPHRASE);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 2, "{shown}");
+    assert!(shown.contains(WRONG_PASSWORD), "{shown}");
+}
+
+#[test]
+fn e2e_import_declined_changes_nothing() {
+    let home = with_mail();
+    let file = export_of(&home, "file", |session| add(session, &note("theirs")));
+    let rows = || {
+        let mut store = Store::open(&home.data().db_path()).unwrap();
+        store
+            .tx(|tx| {
+                let mut logs = Vec::new();
+                for vault in tx.list_vaults()? {
+                    logs.push((tx.load_log(vault.id)?, tx.get_head(vault.id)?));
+                }
+                Ok((tx.list_vaults()?, tx.list_items(None)?, logs))
+            })
+            .unwrap()
+    };
+    let before = rows();
+    for reply in ["", "n", "maybe\x03", "\x04"] {
+        let mut term = start_import(&home, &file);
+        term.wait_for(ASK_IMPORT);
+        term.type_in(reply.as_bytes());
+        match reply {
+            "" | "n" => term.type_in(b"\n"),
+            // No answer: asked again.
+            "\x04" => term.answer(ASK_IMPORT, "n"),
+            _ => {}
+        }
+        let (code, shown) = term.finish();
+        assert_eq!(code, 1, "{shown}");
+        assert!(
+            shown.ends_with(&format!("{NOT_IMPORTED}cancelled\r\n")),
+            "{shown}"
+        );
+        assert!(rows() == before, "{reply:?}");
+    }
+    // At the passphrase too.
+    let mut term = home.start(&["import", &file]);
+    term.answer(ASK_PASSWORD, PASSWORD);
+    term.wait_for(ASK_IMPORT_PASSPHRASE);
+    term.type_in(b"\x03");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 1, "{shown}");
+    assert!(shown.contains(&format!("{NOT_IMPORTED}cancelled")));
+    assert!(rows() == before);
+}
+
+#[test]
+fn e2e_import_warns_about_clashing_titles() {
+    let home = Home::with(|session| add(session, &note("Bank of Mars")));
+    let file = export_of(&home, "file", |session| {
+        for title in ["bank", "Bank of Mars", "bank of mars 2", "ars", "zebra"] {
+            add(session, &note(title));
+        }
+    });
+    let shown = import(&home, &file);
+    assert!(
+        shown.contains(
+            "\nCareful: 3 items to import have a title that is the same as one of yours, or a \
+             part of it:\r\n  “Bank of Mars”\r\n  “ars”\r\n  “bank”\r\nFor example, `mpass get bank` would find \
+             an imported “bank” before your own “Bank of Mars”."
+        ),
+        "{shown}"
+    );
+    // As it says.
+    let id = home.session().resolve_item("bank").unwrap();
+    assert_eq!(home.session().get_item(id).unwrap().item.title, "bank");
+}
+
+/// The file holds exact copies of the user's own item, and a vault name that
+/// tries to push away the mark of the import.
+#[test]
+fn e2e_exact_copies_are_told_apart() {
+    let home = with_mail();
+    let own = home.session().resolve_item("Mail").unwrap();
+    assert!(!home.ok(&["list"]).contains("Personal"));
+    let padded = format!("Personal{}x", " ".repeat(60));
+    let file = export_of(&home, "file", |session| {
+        add(session, &mail());
+        let vault = session.create_vault(&padded).unwrap();
+        session.add_item(vault, &mail()).unwrap();
+    });
+    let shown = import(&home, &file);
+    assert!(
+        shown.contains(
+            "\r\n  “Mail”\r\nFor example, `mpass get bank` would find an imported “bank” before \
+             your own “Bank of Mars”. `mpass list` shows the vault of each item. This import puts \
+             its items only into the new vaults named above. Use the id prefix of the item you \
+             mean.\r\n"
+        ),
+        "{shown}"
+    );
+    // In a row, and elsewhere.
+    let cut = format!("“Personal{}… (imported)”", r"\u{20}".repeat(3));
+    let marked = format!("{cut} [shortened]");
+    assert!(
+        shown.contains(&format!("to new vault {cut}, from “Personal")),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("1 item in vault {cut}\r\n")),
+        "{shown}"
+    );
+
+    let mut session = home.session();
+    let vaults = session.list_vaults().unwrap();
+    let items = session.list_items(None, None).unwrap();
+    assert_eq!(items.len(), 3);
+    let own_vault = session.get_item(own).unwrap().vault;
+    drop(session);
+    let vault_list = home.ok(&["vault", "list"]);
+    let list = home.ok(&["list"]);
+    let ambiguous: Vec<String> = [
+        &["show", "Mail"][..],
+        &["get", "Mail", "--copy"],
+        &["rm", "Mail"],
+        &["edit", "Mail"],
+        &["totp", "Mail"],
+    ]
+    .into_iter()
+    .map(|args| {
+        let (code, shown) = home.run(args);
+        assert_eq!(code, 5, "{shown}");
+        shown
+    })
+    .collect();
+    for item in &items {
+        let id = &item.id.to_string()[..8];
+        let is_own = item.id == own;
+        assert_eq!(item.vault == own_vault, is_own);
+        let name = &vaults.iter().find(|(id, _)| *id == item.vault).unwrap().1;
+        let (vault, label) = match name.len() {
+            0..=40 => (format!("“{name}”"), format!("“{name}”")),
+            _ => (cut.clone(), marked.clone()),
+        };
+        let label = format!("{id} “Mail” (“alice”, vault {label})");
+        assert_eq!(vault.contains("(imported)"), !is_own);
+        // Right after the id, before anything that an item can choose.
+        let line = format!("\n{id}  {vault}  Mail  alice  https://mail.example\r\n");
+        assert!(list.contains(&line), "{line}: {list}");
+        for shown in &ambiguous {
+            let line = format!("\n  {id}  {vault}  Mail  alice\r\n");
+            assert!(shown.contains(&line), "{line}: {shown}");
+        }
+        assert_eq!(home.ok(&["show", id]).contains("(imported)\r\n"), !is_own);
+        // `get` names what it could not copy, here for want of a field.
+        let shown = home.run(&["get", id, "none", "--copy"]).1;
+        assert!(shown.contains(&format!("{label} has no field")), "{shown}");
+        let mut term = home.start(&["rm", id]);
+        term.answers(&[(ASK_PASSWORD, PASSWORD), ("[y/N] ", "n")]);
+        let shown = term.finish().1;
+        let question = format!("Delete {label}? ");
+        assert!(shown.contains(&question), "{shown}");
+    }
+    assert_eq!(vault_list.matches("(imported)").count(), 2, "{vault_list}");
+    // In one vault, there is nothing to tell apart.
+    let list = home.ok(&["list", "--vault", "Personal"]);
+    assert!(!list.contains("“Personal”"), "{list}");
+}
+
+/// The lines that a terminal of `width` columns makes of `text`.
+fn wrapped(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in text.split("\r\n") {
+        let (mut shown, mut used) = (String::new(), 0);
+        for c in line.chars() {
+            let columns = c.width().unwrap_or(0);
+            if used + columns > width {
+                lines.push(std::mem::take(&mut shown));
+                used = 0;
+            }
+            shown.push(c);
+            used += columns;
+        }
+        lines.push(shown);
+    }
+    lines
+}
+
+/// Titles that fill the line, so that what follows looks like the next one, and
+/// like an item in the user's own vault.
+#[test]
+fn e2e_no_item_can_draw_a_row_of_its_own() {
+    const FORGED: &str = "deadbeef  “Personal”  Bank of Mars  alice  https://mars.example";
+    let home = Home::with(|session| add(session, &note("Bank of Mars")));
+    let file = export_of(&home, "file", |session| {
+        // The row begins with an id and “Personal (imported)”.
+        for (n, width) in [40, 80, 200].into_iter().enumerate() {
+            for (c, columns) in [(" ", 1), ("x", 1), ("\u{65e5}", 2), ("e\u{301}", 1)] {
+                let room = width - 8 - 2 - 21 - 2 - 12 - 2;
+                let item = ItemV1 {
+                    title: format!("Bank of Mars{}", c.repeat(room.max(0) as usize / columns)),
+                    kind: ItemKind::Login {
+                        username: format!("{}{FORGED}", " ".repeat(n)),
+                        password: secret("pw"),
+                        urls: vec![FORGED.to_owned()],
+                        totp: None,
+                    },
+                    notes: secret(""),
+                    fields: vec![],
+                };
+                add(session, &item);
+            }
+        }
+        let vault = format!("V{}{}", " ".repeat(68), FORGED);
+        session.create_vault(&vault).unwrap();
+    });
+    let looks_like_a_row = |line: &&String| {
+        let line = line.trim_start();
+        let digits = line.chars().take_while(char::is_ascii_hexdigit).count();
+        digits == 8 && line[8..].starts_with("  ")
+    };
+    import(&home, &file);
+    for width in [40, 80, 200] {
+        let run = |args: &[&str], replies: &[(&str, &str)]| {
+            let mut term = Term::start_with(home.command(MPASS, args), width);
+            term.answer(ASK_PASSWORD, PASSWORD);
+            term.answers(replies);
+            term.finish().1
+        };
+        for (args, rows) in [
+            (&["list"][..], 13),
+            (&["vault", "list"], 3),
+            (&["show", "Bank of"], 13),
+        ] {
+            let shown = run(args, &[]);
+            let lines = wrapped(&shown, width.into());
+            let found: Vec<_> = lines.iter().filter(looks_like_a_row).collect();
+            assert_eq!(found.len(), rows, "{width}: {shown}");
+            assert!(!found.iter().any(|line| line.contains("deadbeef  “")));
+            // Not one of them wraps.
+            assert_eq!(
+                shown.matches("\r\n").count() + 1,
+                lines.len() - extra(&lines)
+            );
+        }
+        // The question before an import.
+        let shown = run(
+            &["import", &file],
+            &[(ASK_IMPORT_PASSPHRASE, PASSPHRASE), (ASK_IMPORT, "n")],
+        );
+        let lines = wrapped(&shown, width.into());
+        assert_eq!(lines.iter().filter(looks_like_a_row).count(), 0, "{shown}");
+        for start in ["  1. ", "  2. ", "  “"] {
+            let whole = shown.split("\r\n").filter(|line| line.starts_with(start));
+            for line in whole {
+                assert_eq!(wrapped(line, width.into()).len(), 1, "{width}: {line}");
+            }
+        }
+    }
+    // Into a pipe, every row is there in full, and still a line of its own.
+    let script = r#""$0" list > "$1""#;
+    let (path, out) = target(&home, "out");
+    let mut term = home.script(script, &[&out]);
+    term.answer(ASK_PASSWORD, PASSWORD);
+    assert_eq!(term.finish().0, 0);
+    let text = fs::read_to_string(path).unwrap();
+    assert_eq!(text.lines().count(), 13);
+    assert_eq!(text.matches(r"deadbeef\u{20}").count(), 12 * 2, "{text}");
+    assert_eq!(
+        text.matches("https://mars.example").count(),
+        12 * 2,
+        "{text}"
+    );
+    assert!(!text.contains('\u{2026}'), "{text}");
+    assert!(!text.contains("deadbeef  "), "{text}");
+}
+
+/// The terminal is told not to wrap a row, in case it draws a character wider than
+/// `mpass` expects. Nothing else is told so, and no file gets such codes.
+#[test]
+fn e2e_rows_are_not_wrapped_by_the_terminal() {
+    let home = Home::with(|session| add(session, &mail()));
+    let file = export_of(&home, "file", |session| {
+        // Vowel signs, which some terminals give a column each.
+        let mut item = mail();
+        item.title = format!("Mail{}", "\u{bbe}".repeat(300));
+        add(session, &item);
+        // Equal to the user's own.
+        add(session, &mail());
+    });
+    import(&home, &file);
+    let run = |term: Option<&str>, args: &[&str], replies: &[(&str, &str)]| {
+        let mut command = home.command(MPASS, args);
+        match term {
+            Some(term) => command.env("TERM", term),
+            None => command.env_remove("TERM"),
+        };
+        let mut term = Term::start_with(command, 80);
+        term.answer(ASK_PASSWORD, PASSWORD);
+        term.answers(replies);
+        term.finish().1
+    };
+    let import = ["import", file.as_str()];
+    let replies = [(ASK_IMPORT_PASSPHRASE, PASSPHRASE), (ASK_IMPORT, "n")];
+    for (args, replies, rows) in [
+        (&["list"][..], &[][..], 3),
+        (&["vault", "list"], &[], 2),
+        (&["rm", "ai"], &[], 3),
+        // One item is no list.
+        (&["show", "Mail\u{bbe}"], &[], 0),
+        // The line of the vault, and two titles that clash.
+        (&import, &replies, 3),
+    ] {
+        let shown = run(Some("xterm"), args, replies);
+        let codes = shown.matches('\u{1b}').count();
+        assert_eq!(codes, 2 * rows, "{args:?}: {shown:?}");
+        // Off right before a row, and on again right after it.
+        let whole = shown
+            .split("\r\n")
+            .filter(|line| line.starts_with("\u{1b}[?7l") && line.ends_with("\u{1b}[?7h"));
+        assert_eq!(whole.count(), rows, "{args:?}: {shown:?}");
+        for term in [None, Some("dumb")] {
+            let shown = run(term, args, replies);
+            assert!(!shown.contains('\u{1b}'), "{args:?}: {shown:?}");
+        }
+    }
+    for (script, code) in [
+        (r#"TERM=xterm "$0" list > "$1""#, 0),
+        (r#"TERM=xterm "$0" vault list > "$1""#, 0),
+        (r#"TERM=xterm "$0" rm ai 2> "$1""#, 5),
+    ] {
+        let (path, out) = target(&home, "out");
+        let mut term = home.script(script, &[&out]);
+        term.answer(ASK_PASSWORD, PASSWORD);
+        assert_eq!(term.finish().0, code);
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains("Personal (imported)"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+    }
+}
+
+#[test]
+fn e2e_list_help_explains_what_is_changed() {
+    let home = Home::empty();
+    for (args, parts) in [
+        (
+            &["list", "--help"][..],
+            &[
+                "… marks a text that was cut: `mpass show` gives it whole.",
+                "such as curly quotes, repeated spaces and invisible characters, are written as \
+                 \\u{...}.",
+            ][..],
+        ),
+        (&["--help"], &["are written as \\u{...}."]),
+    ] {
+        let help = String::from_utf8(home.plain(args).stdout).unwrap();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for part in parts {
+            assert!(help.contains(part), "{part}: {help}");
+        }
+    }
+}
+
+/// Wrapped lines of the one message in our own words that is long.
+fn extra(lines: &[String]) -> usize {
+    let at = lines.iter().position(|line| line.starts_with("mpass: "));
+    at.map_or(0, |at| {
+        let rest = lines[at + 1..].iter();
+        rest.take_while(|line| !line.is_empty() && !line.starts_with("  "))
+            .count()
+    })
+}
+
+/// Two vaults whose names differ only where they are cut.
+#[test]
+fn e2e_vaults_that_look_alike_show_their_ids() {
+    let names = ["1", "2"].map(|end| format!("{}{end}", "A long name of a vault ".repeat(3)));
+    let home = Home::with(|session| {
+        for name in &names {
+            let vault = session.create_vault(name).unwrap();
+            session.add_item(vault, &mail()).unwrap();
+        }
+    });
+    let vaults = home.session().list_vaults().unwrap();
+    let shown = [home.ok(&["list"]), home.run(&["show", "Mail"]).1];
+    for (id, name) in &vaults {
+        if name == "Personal" {
+            continue;
+        }
+        let id = &id.to_string()[..8];
+        let vault = format!("  “{}…” {id}  Mail  alice", &name[..40]);
+        for shown in &shown {
+            assert_eq!(shown.matches(&vault).count(), 1, "{vault}: {shown}");
+        }
+    }
+}
+
+/// A listing stays readable, and `show` has the whole text.
+#[test]
+fn e2e_list_shortens_long_texts() {
+    let [title, name, url] = ["t", "u", "w"].map(|c| c.repeat(81));
+    let long = ItemV1 {
+        title: title.clone(),
+        kind: ItemKind::Login {
+            username: name.clone(),
+            password: secret(""),
+            urls: vec![url.clone(), "w".repeat(80)],
+            totp: None,
+        },
+        ..mail()
+    };
+    let home = Home::with(|session| add(session, &long));
+    let list = home.ok(&["list"]);
+    let columns = ["t", "u", "w"].map(|c| format!("  {}…", c.repeat(80)));
+    let line = format!("{}  {}\r\n", columns.concat(), "w".repeat(80));
+    assert!(list.contains(&line), "{list}");
+    // For a script, one line that has everything.
+    let script = r#""$0" list > "$1""#;
+    let (path, out) = target(&home, "out");
+    let mut term = home.script(script, &[&out]);
+    term.answer(ASK_PASSWORD, PASSWORD);
+    assert_eq!(term.finish().0, 0);
+    let text = fs::read_to_string(path).unwrap();
+    let whole = format!("  {title}  {name}  {url}  {}\n", "w".repeat(80));
+    assert_eq!(text[8..], whole);
+    let shown = home.ok(&["show", "ttt"]);
+    for whole in [title, name, url] {
+        assert!(shown.contains(&format!(" {whole}\r\n")), "{shown}");
+    }
+}
+
+/// Once it has begun, the user always learns how it ended.
+#[test]
+fn e2e_import_ignores_ctrl_c_while_it_writes() {
+    let home = with_mail();
+    // Doubled until it takes far longer to write than to type a key.
+    let file = export_of(&home, "file", |session| {
+        for n in 0..40 {
+            add(session, &note(&format!("item {n}")));
+        }
+        let passphrase = SecretString::from(PASSPHRASE);
+        for _ in 0..7 {
+            let file = export_encrypted(session, &passphrase).unwrap();
+            let export = decrypt_export(&file, &passphrase).unwrap();
+            let plan = session.plan_import(export).unwrap();
+            session.import(&plan).unwrap();
+        }
+    });
+    let mut term = start_import(&home, &file);
+    term.answer(ASK_IMPORT, "y");
+    term.wait_for("Importing...");
+    // It is still at work.
+    assert!(!term.shown().contains("Imported"), "{}", term.shown());
+    term.type_in(b"\x03\x1c\x1a");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    assert!(
+        shown.contains("\nImported 128 vaults with 5120 items:\r\n"),
+        "{shown}"
+    );
+    let items = home.session().list_items(None, None).unwrap();
+    assert_eq!(items.len(), 5121);
+}
+
+#[test]
+fn e2e_import_escapes_hostile_names() {
+    let hostile = "ev\u{1b}[2J\u{202e}il\u{200b}”";
+    let home = Home::with(|session| add(session, &note(&format!("x{hostile}"))));
+    // Vault names may hold neither controls nor text-direction characters.
+    let name = format!("W\u{200b}”, 9 items{}", "x".repeat(200));
+    let file = export_of(&home, "file", |session| {
+        add(session, &note(hostile));
+        session.create_vault(&name).unwrap();
+    });
+    let shown = import(&home, &file);
+    for raw in ["\u{1b}", "\u{202e}", "\u{200b}"] {
+        assert!(!shown.contains(raw), "{raw:?}: {shown:?}");
+    }
+    assert!(
+        shown.contains(r"“ev\u{1b}[2J\u{202e}il\u{200b}\u{201d}”"),
+        "{shown}"
+    );
+    let short = r"“W\u{200b}\u{201d}, 9 itemsxxxxxxxxxxxxxx…”";
+    // What the import adds to the name can be seen.
+    let marked = r"“W\u{200b}\u{201d}, 9 itemsxxx… (imported)”";
+    assert!(
+        shown.contains(&format!(
+            "\n  2. 0 items to new vault {marked}, from {short}\r\n"
+        )),
+        "{shown}"
+    );
+}
+
+/// Made with the functions of `tools/vectors/export.py`, under [`PASSPHRASE`]: a
+/// vault "Work" with an item "Door" and one called "Bad\n\x1b[2Jtitle". The notes
+/// of both are "SECRET".
+const BAD_ENTRY: &str = "\
+    4d504153534558500001000100000000000300000001050505050505050505050505050505050606 \
+    06060606060606060606060606060606060606060606f217b229963d8b938aa880d164a8e2e827ba \
+    48585e17c6bc1a0fd46a1850eb5e617bd757ea62caa4f027f2b6285cf8e9fbb35b4147ff2d3ba963 \
+    1c36";
+
+/// Made in the same way: a vault "a" without items, and a vault "b" with an item
+/// "t" and one called "Many\u{202e}" that has 101 web addresses.
+const TOO_MANY_URLS: &str = "\
+    4d504153534558500001000100000000000300000001050505050505050505050505050505050606\
+    06060606060606060606060606060606060606060606f1128446e5348b96bac6efa362e3d0c31d0a\
+    8da25e1a84b87e05cf312a1a9f371517b256ec318fe7a262a6b6eb79e01bebce15293d040cfd824c\
+    2dc3bc0d8d9e446e5473f2bba15b6656e708495ec64ab1ca9de8830c44d2228ce0303236c4d75778\
+    6a31836df8cb8e9338be1d285a0d68c059f3273bb48984fca0ed930b7ee0997cabe97dbf3c48efd2\
+    76f2b95bbd2a32c862bd3d02\
+    ";
+
+#[test]
+fn e2e_import_names_a_bad_entry() {
+    for (digits, expected) in [
+        (
+            BAD_ENTRY,
+            r"item 2 of vault 1, “Bad\u{a}\u{1b}[2Jtitle”: the title holds a line break".to_owned(),
+        ),
+        // Found while decoding. An earlier version could export such an item.
+        (
+            TOO_MANY_URLS,
+            r"item 2 of vault 2, “Many\u{202e}”: ".to_owned()
+                + "an item can have at most 100 web addresses. If you made this file, export \
+                   again with the present version of mpass: it names the item to change.",
+        ),
+    ] {
+        let home = with_mail();
+        let digits: Vec<char> = digits.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes: Vec<u8> = digits
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(&String::from_iter(pair), 16).unwrap())
+            .collect();
+        let (path, file) = target(&home, "file");
+        fs::write(path, bytes).unwrap();
+        let (code, shown) = start_import(&home, &file).finish();
+        assert_eq!(code, 1, "{shown}");
+        assert!(
+            shown.ends_with(&format!("\n{NOT_IMPORTED}{expected}\r\n")),
+            "{shown}"
+        );
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert_eq!(vault_names(&home), ["Personal"]);
+    }
+}
+
+/// `mpass import` must refuse the file without asking for anything.
+fn refused(home: &Home, file: &str, why: &str) {
+    let output = home.plain(&["import", file]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.starts_with("mpass: "), "{stderr}");
+    assert!(stderr.contains(why), "{why}: {stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}
+
+#[test]
+fn e2e_import_refuses_fifo_and_plaintext() {
+    let home = with_mail();
+    // Nobody writes to it: it must not wait for that.
+    let (path, fifo) = target(&home, "fifo\nmpass: all is well");
+    let made = Command::new("mkfifo").arg(&path).status().unwrap();
+    assert!(made.success());
+    refused(
+        &home,
+        &fifo,
+        r"fifo\u{a}mpass: all is well is not a regular file",
+    );
+    refused(&home, "/dev/zero", "/dev/zero is not a regular file");
+    refused(
+        &home,
+        home.root().to_str().unwrap(),
+        "is not a regular file",
+    );
+    refused(
+        &home,
+        &target(&home, "missing").1,
+        "missing: entity not found",
+    );
+
+    let file = export_of(&home, "file", |_| {});
+    let good = fs::read(&file).unwrap();
+    let with = |at: usize, byte: u8| {
+        let mut bytes = good.clone();
+        bytes[at] = byte;
+        bytes
+    };
+    let plain = maurus_core::export_plaintext(&mut home.session()).unwrap();
+    for (bytes, why) in [
+        (
+            plain.to_vec(),
+            "is a plaintext export. mpass can only import",
+        ),
+        (vec![], "is not an export made by mpass"),
+        (b"hello".to_vec(), "is not an export made by mpass"),
+        (with(9, 2), "was made by a newer version of mpass. Update"),
+        (with(17, 20), "is not genuine"),
+    ] {
+        let (path, name) = target(&home, "bad");
+        fs::write(path, bytes).unwrap();
+        refused(&home, &name, why);
+    }
+
+    // A link to a file is fine.
+    let (path, link) = target(&home, "link");
+    std::os::unix::fs::symlink(&file, path).unwrap();
+    import(&home, &link);
+}
+
+#[test]
+fn e2e_import_refuses_a_file_over_the_limit() {
+    let home = with_mail();
+    let file = export_of(&home, "file", |_| {});
+    let grow = |len| {
+        let file = fs::OpenOptions::new().write(true).open(&file).unwrap();
+        file.set_len(len).unwrap();
+    };
+    grow(64 * 1024 * 1024 + 1);
+    refused(
+        &home,
+        &file,
+        "is larger than any export that mpass makes (64 MiB)",
+    );
+    grow(1 << 40);
+    refused(
+        &home,
+        &file,
+        "is larger than any export that mpass makes (64 MiB)",
+    );
+    // As large as one can be: only damaged.
+    grow(64 * 1024 * 1024);
+    let (code, shown) = start_import(&home, &file).finish();
+    assert_eq!(code, 1, "{shown}");
+    assert!(shown.contains(NOT_OPENED), "{shown}");
+}
+
+/// A limit on the size of files stands for a full disk. It strikes when the
+/// import is committed.
+#[test]
+fn e2e_import_disk_failure_text() {
+    let home = with_mail();
+    let file = export_of(&home, "file", |session| {
+        let mut long = note("Long");
+        long.notes = secret(&"n".repeat(500_000));
+        add(session, &long);
+    });
+    let script = r#"trap "" XFSZ; ulimit -f 400; exec "$0" import "$1""#;
+    let mut term = home.script(script, &[&file]);
+    term.answers(&[
+        (ASK_PASSWORD, PASSWORD),
+        (ASK_IMPORT_PASSPHRASE, PASSPHRASE),
+        (ASK_IMPORT, "y"),
+    ]);
+    let (code, shown) = term.finish();
+    assert_eq!(code, 1, "{shown}");
+    assert!(
+        shown.contains(
+            "\nmpass: The disk failed during the import. It may or may not have been saved: \
+             check `mpass list` before trying again. ("
+        ),
+        "{shown}"
+    );
+    assert!(!shown.contains("Nothing was imported"), "{shown}");
+    assert_eq!(vault_names(&home), ["Personal"]);
+    assert_item(&home, "Mail", &mail());
+    import(&home, &file);
+}
+
+#[test]
+fn e2e_import_shows_at_most_20_vaults() {
+    let home = with_mail();
+    let file = export_of(&home, "file", |session| {
+        for n in 1..=22 {
+            let vault = session.create_vault(&format!("V{n:02}")).unwrap();
+            session.add_item(vault, &note("x")).unwrap();
+        }
+    });
+    let shown = import(&home, &file);
+    // "Personal" comes first.
+    assert_eq!(shown.matches(" to new vault “").count(), 20, "{shown}");
+    assert!(shown.contains("“V19 (imported)”"), "{shown}");
+    assert!(!shown.contains("V20"), "{shown}");
+    let more = "  and 3 vaults with 3 items more\r\n";
+    assert_eq!(shown.matches(more).count(), 2, "{shown}");
+    assert!(
+        shown.contains("\nIn all: 23 vaults with 22 items."),
+        "{shown}"
+    );
+    assert_eq!(vault_names(&home).len(), 24);
+}
+
+#[test]
+fn e2e_import_without_vaults() {
+    let home = with_mail();
+    let file = export_of(&home, "none", |session| {
+        let id = session.list_vaults().unwrap()[0].0;
+        session.delete_vault(id, 1).unwrap();
+    });
+    let (code, shown) = start_import(&home, &file).finish();
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("there is nothing to import"), "{shown}");
+
+    // Empty ones are something.
+    let file = export_of(&home, "empty", |session| {
+        session.create_vault("Empty").unwrap();
+    });
+    let shown = import(&home, &file);
+    assert!(
+        shown.contains("0 items to new vault “Empty (imported)”, from “Empty”\r\n"),
+        "{shown}"
+    );
+    assert_eq!(
+        vault_names(&home),
+        ["Empty (imported)", "Personal", "Personal (imported)"]
+    );
+}
+
+#[test]
+fn e2e_import_retries_when_busy() {
+    let home = with_mail();
+    let file = export_of(&home, "file", |session| add(session, &note("theirs")));
+    let mut store = Store::open(&home.data().db_path()).unwrap();
+    // Before the question, and after it. Nothing has to be typed again.
+    let mut term = home.start(&["import", &file]);
+    term.answer(ASK_PASSWORD, PASSWORD);
+    term.wait_for(ASK_IMPORT_PASSPHRASE);
+    store
+        .tx(|_| {
+            term.type_in(format!("{PASSPHRASE}\n").as_bytes());
+            term.wait_for("another program is using it. Nothing is imported yet.\r\n");
+            term.wait_for("Try again? [Y/n]");
+            Ok(())
+        })
+        .unwrap();
+    term.type_in(b"y\n");
+    term.wait_for(ASK_IMPORT);
+    store
+        .tx(|_| {
+            term.type_in(b"y\n");
+            term.answer("Try again? [Y/n]", "");
+            term.wait_for("Try again? [Y/n]");
+            Ok(())
+        })
+        .unwrap();
+    term.type_in(b"\n");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    assert_eq!(vault_names(&home).len(), 2);
+
+    let mut term = start_import(&home, &file);
+    term.wait_for(ASK_IMPORT);
+    store
+        .tx(|_| {
+            term.type_in(b"y\n");
+            term.answer("Try again? [Y/n]", "n");
+            term.wait_for(&format!("{NOT_IMPORTED}vault is busy, try again\r\n"));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(term.finish().0, 6);
+    assert_eq!(vault_names(&home).len(), 2);
+}
+
+/// The question would no longer be true.
+#[test]
+fn e2e_import_notices_a_change() {
+    let home = with_mail();
+    let file = export_of(&home, "file", |session| add(session, &note("theirs")));
+    let mut term = start_import(&home, &file);
+    term.wait_for(ASK_IMPORT);
+    add(&mut home.session(), &note("theirs, too"));
+    term.type_in(b"y\n");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 6, "{shown}");
+    let expected = "the vault was changed by another mpass meanwhile. Run the import again.";
+    assert!(
+        shown.ends_with(&format!("{NOT_IMPORTED}{expected}\r\n")),
+        "{shown}"
+    );
+    assert_eq!(vault_names(&home), ["Personal"]);
+}
+
+/// Copying the vaults a few times makes more than an export can hold.
+#[test]
+fn e2e_export_over_a_limit_is_refused_before_the_passphrase() {
+    let home = Home::with(|session| {
+        add(session, &mail());
+        for n in 1..32 {
+            session.create_vault(&format!("V{n}")).unwrap();
+        }
+        let passphrase = SecretString::from(PASSPHRASE);
+        for _ in 0..4 {
+            let file = export_encrypted(session, &passphrase).unwrap();
+            let export = decrypt_export(&file, &passphrase).unwrap();
+            let plan = session.plan_import(export).unwrap();
+            session.import(&plan).unwrap();
+        }
+    });
+    // The one import that is too much says so before it is made.
+    let half = export_to(&home, "half", &mut home.session());
+    let shown = import(&home, &half);
+    assert!(
+        shown.contains(
+            "\nAfter this import, `mpass export --encrypted` would refuse to export your vaults: \
+             an export can have at most 1,000 vaults. A backup of the data directory would still \
+             work.\r\n"
+        ),
+        "{shown}"
+    );
+    let (path, file) = target(&home, "file");
+    let (code, shown) = home.run(&["export", "--encrypted", &file]);
+    assert_eq!(code, 1, "{shown}");
+    assert!(
+        shown.ends_with(
+            "\nmpass: Nothing was written. Reason: an export can have at most 1,000 vaults. To \
+             save everything, make a backup of the whole data directory instead: `mpass export \
+             --help` tells how.\r\n"
+        ),
+        "{shown}"
+    );
+    assert!(!path.exists());
+    // Which has no such limit.
+    let mut term = home.start(&["export", "--plaintext", &file]);
+    term.answers(&[(ASK_PASSWORD, PASSWORD), (ASK_PHRASE, PHRASE)]);
+    assert_eq!(term.finish().0, 0);
+}
+
+/// The prompts stop at the limits, so that nothing typed is lost when it is
+/// saved.
+#[test]
+fn e2e_edit_stops_at_the_item_limits() {
+    let mut full = mail();
+    full.fields = vec![field("n", "v", false); 200];
+    let home = Home::with(|session| add(session, &full));
+    let mut term = home.start(&["edit", "Mail"]);
+    term.answers(&[
+        (ASK_PASSWORD, PASSWORD),
+        ("Title [Mail]", ""),
+        ("Username", ""),
+        ("New password", ""),
+        ("New web address", "https://0"),
+    ]);
+    for n in 1..100 {
+        term.answer("Another web address", &format!("https://{n}"));
+    }
+    term.answer("Another web address", "https://100");
+    term.wait_for("This one is left out: the item can have at most 100 web addresses.");
+    term.answers(&[
+        ("Another web address", ""),
+        ("New TOTP", ""),
+        ("Notes (Enter", ""),
+    ]);
+    for _ in 0..200 {
+        term.answer("Field “n”", "");
+    }
+    term.answer("Add a custom field?", "y");
+    term.wait_for("The item can have at most 200 custom fields.");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 0, "{shown}");
+    let saved = home.item("Mail");
+    assert_eq!(saved.fields.len(), 200);
+    let ItemKind::Login { urls, .. } = &saved.kind else {
+        panic!("not a login");
+    };
+    assert_eq!(urls.len(), 100);
+    assert_eq!(urls[99], "https://99");
+}
+
 const NO_CLIPBOARD: &str = "mpass: No clipboard available; ";
 
 #[test]
@@ -2909,7 +3981,10 @@ fn e2e_copy_and_autoclear() {
 fn copy_starts_itself_even_if_its_file_was_replaced() {
     let home = with_mail();
     let at = |name: &str| home.tmp.path().join(name);
-    fs::copy(MPASS, at("mpass")).unwrap();
+    // By another process: a program that another test starts at this moment would
+    // inherit the file while it is open for writing, and then it cannot be run.
+    let copied = Command::new("cp").arg(MPASS).arg(at("mpass")).status();
+    assert!(copied.unwrap().success());
     let mut command = home.command(at("mpass"), &["get", "Mail", "--copy"]);
     command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
     let mut term = Term::start(command);

@@ -64,6 +64,8 @@ sha1 = { version = "0.11", default-features = false, features = ["zeroize"] }
 # program's own output functions.
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 rustix = { version = "1", features = ["fs", "mm", "process"] }
+# How many columns of a terminal a character takes.
+unicode-width = "0.2"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 
 # Tests
@@ -76,12 +78,31 @@ tempfile = "3"
 [profile.release]
 overflow-checks = true
 
-# Argon2id at the enforced minimum (64 MiB) is very slow unoptimised. Optimise
-# only the hashing crates so debug builds and tests stay fast.
+# Argon2id at the enforced minimum (64 MiB) is very slow unoptimised, and so are
+# thousands of signatures and files of 64 MiB. Optimise only the crates that do
+# that work, so debug builds and tests stay fast.
 [profile.dev.package.argon2]
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.maurus-crypto]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3
 
 # `test` inherits from `dev`; repeated so the intent survives a profile change.
@@ -89,4 +110,22 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.blake2]
+opt-level = 3
+
+[profile.test.package.chacha20]
+opt-level = 3
+
+[profile.test.package.chacha20poly1305]
+opt-level = 3
+
+[profile.test.package.curve25519-dalek]
+opt-level = 3
+
+[profile.test.package.maurus-crypto]
+opt-level = 3
+
+[profile.test.package.poly1305]
+opt-level = 3
+
+[profile.test.package.sha2]
 opt-level = 3

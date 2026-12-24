@@ -4,12 +4,13 @@ use std::fmt;
 
 use maurus_crypto::CryptoError;
 
-use crate::ItemSummary;
+use crate::{ExportKind, ItemSummary};
 
 /// Failure of a `maurus-core` operation.
 ///
 /// No variant may carry secret data. `Debug` leaves out the contents of
-/// [`CoreError::Ambiguous`], [`CoreError::Io`] and [`CoreError::IncompleteInit`].
+/// [`CoreError::Ambiguous`], [`CoreError::Io`] and [`CoreError::IncompleteInit`],
+/// and the title in [`CoreError::BadEntry`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum CoreError {
     /// The vault is locked.
@@ -41,6 +42,26 @@ pub enum CoreError {
     /// what to do about it: only paths and fixed text, and only ever advice to
     /// move files away, never to delete them.
     IncompleteInit(String),
+    /// The file is no encrypted export that this version can read: what it is
+    /// instead. Never [`ExportKind::Encrypted`].
+    BadExport(ExportKind),
+    /// An export would hold, or holds, more than is allowed: the limit.
+    OverLimit(&'static str),
+    /// A vault or an item of an export that is not acceptable. Nothing was
+    /// imported or exported.
+    BadEntry {
+        /// The position of the vault in the export, from 0.
+        vault: usize,
+        /// The position of the item in the vault, from 0. `None` if it is the
+        /// vault itself.
+        item: Option<usize>,
+        /// The title of the item, or the name of the vault. Whoever made the
+        /// file chose it, so neither `Display` nor `Debug` shows it: escape
+        /// and shorten it.
+        title: String,
+        /// What is wrong.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Debug for CoreError {
@@ -58,6 +79,19 @@ impl fmt::Debug for CoreError {
             Self::InvalidInput(what) => f.debug_tuple("InvalidInput").field(what).finish(),
             Self::OutOfMemory => f.write_str("OutOfMemory"),
             Self::IncompleteInit(_) => f.write_str("IncompleteInit(..)"),
+            Self::BadExport(kind) => f.debug_tuple("BadExport").field(kind).finish(),
+            Self::OverLimit(limit) => f.debug_tuple("OverLimit").field(limit).finish(),
+            Self::BadEntry {
+                vault,
+                item,
+                title: _,
+                reason,
+            } => f
+                .debug_struct("BadEntry")
+                .field("vault", vault)
+                .field("item", item)
+                .field("reason", reason)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -80,6 +114,29 @@ impl fmt::Display for CoreError {
             Self::InvalidInput(what) => f.write_str(what),
             Self::OutOfMemory => f.write_str("not enough memory"),
             Self::IncompleteInit(advice) => f.write_str(advice),
+            Self::BadExport(kind) => f.write_str(match kind {
+                ExportKind::Encrypted => "not an acceptable export",
+                ExportKind::Plaintext => "this is a plaintext export, not an encrypted one",
+                ExportKind::NotAnExport => "this is not an export made by mpass",
+                ExportKind::NewerVersion => "this export was made by a newer version of mpass",
+                ExportKind::BadParameters => {
+                    "this export is not genuine: no mpass writes one with such parameters"
+                }
+            }),
+            Self::OverLimit(limit) => write!(f, "over a limit: {limit}"),
+            // People count from 1.
+            Self::BadEntry {
+                vault,
+                item: Some(item),
+                title: _,
+                reason,
+            } => write!(f, "item {} of vault {}: {reason}", item + 1, vault + 1),
+            Self::BadEntry {
+                vault,
+                item: None,
+                title: _,
+                reason,
+            } => write!(f, "vault {}: {reason}", vault + 1),
         }
     }
 }
@@ -149,6 +206,22 @@ mod tests {
             format!("{:?}", CoreError::InvalidInput("invalid id")),
             "InvalidInput(\"invalid id\")"
         );
+    }
+
+    #[test]
+    fn bad_entry_shows_positions_but_no_title() {
+        let error = |item| CoreError::BadEntry {
+            vault: 1,
+            item,
+            title: "evil".into(),
+            reason: "the title is empty",
+        };
+        let item = error(Some(4));
+        assert_eq!(item.to_string(), "item 5 of vault 2: the title is empty");
+        assert_eq!(error(None).to_string(), "vault 2: the title is empty");
+        for error in [item, error(None)] {
+            assert!(!format!("{error:?} {error:#?} {error}").contains("evil"));
+        }
     }
 
     #[test]

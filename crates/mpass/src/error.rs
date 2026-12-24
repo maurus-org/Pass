@@ -71,6 +71,9 @@ impl CliError {
                 | CoreError::InvalidInput(_)
                 | CoreError::OutOfMemory
                 | CoreError::UnsupportedVersion
+                | CoreError::BadExport(_)
+                | CoreError::OverLimit(_)
+                | CoreError::BadEntry { .. }
                 | CoreError::Locked => 1,
                 CoreError::Integrity(_) | CoreError::Crypto => 4,
                 CoreError::NotFound | CoreError::Ambiguous(_) => 5,
@@ -140,6 +143,8 @@ impl std::error::Error for CliError {}
 
 #[cfg(test)]
 mod tests {
+    use maurus_core::ExportKind;
+
     use super::*;
 
     #[test]
@@ -170,6 +175,17 @@ mod tests {
             (CliError::NoSecretKey("x".into()), 7),
             (core(CoreError::Changed), 6),
             (core(CoreError::UnsupportedVersion), 1),
+            (core(CoreError::BadExport(ExportKind::Plaintext)), 1),
+            (core(CoreError::OverLimit("x")), 1),
+            (
+                core(CoreError::BadEntry {
+                    vault: 0,
+                    item: None,
+                    title: "x".into(),
+                    reason: "x",
+                }),
+                1,
+            ),
             (CliError::NoTty, 8),
             (CliError::Told("x".into(), Box::new(CliError::NoTty)), 8),
         ] {

@@ -20,7 +20,7 @@ use clap::Parser;
 
 use cli::Cli;
 use error::CliError;
-use render::{Piece, safe, safe_lines, warn};
+use render::{Piece, safe, safe_lines, warn, warn_row};
 
 /// Returns instead of calling `process::exit`, so that everything is dropped:
 /// the session closes, its write-ahead log is folded in and secrets are wiped.
@@ -73,7 +73,7 @@ fn report(error: &CliError) {
     warn(&[&"mpass: ", &text]);
     if let CliError::Ambiguous(labels) | CliError::WhichVault(_, labels) = error {
         for label in labels {
-            warn(&[&"  ", &label.line()]);
+            warn_row(&label.row());
         }
     }
 }

@@ -1,16 +1,19 @@
 //! `add`, `list`, `show`, `edit` and `rm`.
 
+use std::collections::HashMap;
+
 use maurus_core::{
     CharsetOpts, CoreError, CustomField, ExposeSecret, ItemId, ItemKind, ItemSummary, ItemV1,
-    Session, StoredItem, VaultId, Zeroizing, generate_password,
+    MAX_ITEM_FIELDS, MAX_ITEM_URLS, Session, StoredItem, VaultId, Zeroizing, generate_password,
 };
 
-use super::{again, confirm, not_empty, tell, totp, unlock, vault};
+use super::{again, confirm, not_empty, tell, totp, unlock, vault, while_busy};
 use crate::cli::AddCommand;
 use crate::error::CliError;
 use crate::prompt::{prompt_choice, prompt_line, prompt_notes, prompt_secret};
 use crate::render::{
-    Label, MASK, Piece, join, print, quoted, safe, safe_lines, say, short, short_id, short_quoted,
+    Label, MASK, Piece, Row, Safe, join, look_alikes, name, name_in_row, print, print_row, quoted,
+    safe, safe_lines, say, short, short_id, short_quoted,
 };
 
 pub const NO_ITEM_NAME: &str = "the item is empty: give an id prefix or a title";
@@ -43,7 +46,11 @@ pub fn add(command: AddCommand) -> Result<(), CliError> {
             } else {
                 ask_secret("Password (not shown as you type; Enter for none): ")?
             };
-            let urls = ask_urls(ask_text(&"Web address (Enter for none): ")?, Mode::Add)?;
+            let urls = ask_urls(
+                ask_text(&"Web address (Enter for none): ")?,
+                Mode::Add,
+                MAX_ITEM_URLS,
+            )?;
             let totp = match ask_totp(
                 &"TOTP secret or otpauth:// link (not shown; Enter for none): ",
                 Mode::Add,
@@ -67,7 +74,7 @@ pub fn add(command: AddCommand) -> Result<(), CliError> {
         AddCommand::Note { .. } => (ItemKind::Note, ask_notes()?),
     };
     let mut fields = Vec::new();
-    ask_new_fields(&mut fields, Mode::Add)?;
+    ask_new_fields(&mut fields, Mode::Add, MAX_ITEM_FIELDS)?;
 
     let item = ItemV1 {
         title,
@@ -132,13 +139,29 @@ pub fn list(query: Option<&str>, vault: Option<&str>) -> Result<(), CliError> {
               shows the vaults."
         }]);
     }
+    // Two items can look exactly alike, one of them made to be mistaken for the
+    // other, and only the vault tells them apart. So it is shown, before
+    // anything that whoever made the item has chosen. That alone would not be
+    // enough: on a terminal, the text of an item could fill its line, go on in the
+    // next and look like another row there. What prevents this is that `Row` cuts
+    // each one to the width of the terminal, and tells the terminal not to wrap
+    // it. Escaping “ and repeated spaces does not: it only keeps one column from
+    // passing for several within its own row.
+    let vaults = match vault {
+        Some(_) => Vec::new(),
+        None => session.list_vaults()?,
+    };
+    let look_alikes = look_alikes(&vaults);
+    let names: HashMap<VaultId, &String> = vaults.iter().map(|(id, name)| (*id, name)).collect();
     for item in &items {
-        let texts = std::iter::once(&item.title)
-            .chain(item.username.iter().filter(|name| !name.is_empty()))
-            .chain(&item.urls);
-        let columns: Vec<_> = texts.map(|text| join(&[&"  ", &safe(text)])).collect();
-        let columns: Vec<&dyn Piece> = columns.iter().map(|column| column as _).collect();
-        print(&[&short_id(&item.id), &join(&columns)])?;
+        let vault = (vaults.len() > 1).then(|| match names.get(&item.vault) {
+            Some(name) => name_in_row(name, look_alikes.get(&item.vault)),
+            // Deleted since the items were read, and so empty by now.
+            None => name_in_row("deleted", Some(&item.vault)),
+        });
+        let username = item.username.iter().filter(|name| !name.is_empty());
+        let others = username.chain(&item.urls);
+        print_row(&Row::item("", &item.id, vault, &item.title, others))?;
     }
     Ok(())
 }
@@ -155,14 +178,15 @@ pub fn show(query: &str, reveal: bool) -> Result<(), CliError> {
         fields,
     } = &stored.item;
     print(&[&"Id:        ", &short_id(&id)])?;
-    print(&[&"Title:     ", &safe(title)])?;
+    // Names, unlike values, are never shown as if they were exact.
+    print(&[&"Title:     ", &name(title)])?;
     if let ItemKind::Login { username, .. } = kind
         && !username.is_empty()
     {
-        print(&[&"Username:  ", &safe(username)])?;
+        print(&[&"Username:  ", &name(username)])?;
     }
     if let Some(vault) = &label.vault {
-        print(&[&"Vault:     ", &safe(vault)])?;
+        print(&[&"Vault:     ", &name(vault)])?;
     }
     match kind {
         ItemKind::Login {
@@ -223,17 +247,31 @@ fn show_secret(
     reveal: bool,
     to_copy: Option<&'static str>,
 ) -> Result<(), CliError> {
-    if !reveal {
-        return print(&[label, &MASK]);
+    for line in secret_lines(label, value, reveal, to_copy) {
+        print(&[&line])?;
     }
+    Ok(())
+}
+
+fn secret_lines(
+    label: &dyn Piece,
+    value: &str,
+    reveal: bool,
+    to_copy: Option<&'static str>,
+) -> Vec<Safe> {
+    if !reveal {
+        return vec![join(&[label, &MASK])];
+    }
+    let mut lines = Vec::new();
     let text = safe(value);
     if !text.is_exact() {
-        print(&[&INEXACT])?;
+        lines.push(join(&[&INEXACT]));
         if let Some(command) = to_copy {
-            print(&[&"(To copy the exact value: `", &command, &"`)"])?;
+            lines.push(join(&[&"(To copy the exact value: `", &command, &"`)"]));
         }
     }
-    print(&[label, &text])
+    lines.push(join(&[label, &text]));
+    lines
 }
 
 /// Copies one value of an item. Prints nothing secret, whatever happens.
@@ -407,8 +445,10 @@ pub fn edit(query: &str) -> Result<(), CliError> {
         changed |= edit_totp(totp)?;
     }
     changed |= edit_notes(&mut item.notes)?;
+    // One from before there was a limit keeps what it has.
+    let max = MAX_ITEM_FIELDS.max(item.fields.len());
     changed |= edit_fields(&mut item.fields)?;
-    changed |= ask_new_fields(&mut item.fields, Mode::Edit)?;
+    changed |= ask_new_fields(&mut item.fields, Mode::Edit, max)?;
     if !changed {
         say(&[&"Nothing changed."]);
         return Ok(());
@@ -464,22 +504,14 @@ pub fn rm(query: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Saves what the user has typed. While another program keeps the vault busy,
-/// offers to try again, so that it is not lost.
+/// Saves what the user has typed, as [`while_busy`].
 fn save<T>(mut write: impl FnMut() -> Result<T, CoreError>) -> Result<T, CliError> {
-    loop {
-        match write() {
-            Err(CoreError::Busy) => {
-                tell(&[&"The vault is busy: another program is using it. Nothing is saved yet."])?;
-                if !confirm(&"Try again? [Y/n] ", true)? {
-                    return Err(CliError::Conflict(
-                        "the vault is busy; nothing was saved".to_owned(),
-                    ));
-                }
-            }
-            done => return Ok(done?),
+    while_busy("Nothing is saved yet.", || Ok(write()?)).map_err(|error| match error {
+        CliError::Core(CoreError::Busy) => {
+            CliError::Conflict("the vault is busy; nothing was saved".to_owned())
         }
-    }
+        error => error,
+    })
 }
 
 /// An item as it is stored, and how to call it.
@@ -498,11 +530,13 @@ pub fn find(session: &mut Session, query: &str) -> Result<Found, CliError> {
         Err(CoreError::NotFound) => return Err(no_item()),
         Err(CoreError::Ambiguous(items)) => {
             let vaults = session.list_vaults()?;
+            let look_alikes = look_alikes(&vaults);
             let label = |item: ItemSummary| Label {
                 id: item.id,
                 name: item.title,
                 username: item.username,
                 vault: vault_name(&vaults, item.vault),
+                vault_id: look_alikes.get(&item.vault).copied(),
             };
             return Err(CliError::Ambiguous(items.into_iter().map(label).collect()));
         }
@@ -513,8 +547,9 @@ pub fn find(session: &mut Session, query: &str) -> Result<Found, CliError> {
         Err(CoreError::NotFound) => return Err(no_item()),
         stored => stored?,
     };
-    let vault = vault_name(&session.list_vaults()?, stored.vault);
-    let label = label(id, &stored.item, vault);
+    let vaults = session.list_vaults()?;
+    let mut label = label(id, &stored.item, vault_name(&vaults, stored.vault));
+    label.vault_id = look_alikes(&vaults).get(&stored.vault).copied();
     Ok(Found { id, stored, label })
 }
 
@@ -527,6 +562,7 @@ fn label(id: ItemId, item: &ItemV1, vault: Option<String>) -> Label {
             ItemKind::Note => None,
         },
         vault,
+        vault_id: None,
     }
 }
 
@@ -624,8 +660,9 @@ impl Mode {
     }
 }
 
-/// `first` and the web addresses after it, up to an empty one.
-fn ask_urls(first: Zeroizing<String>, mode: Mode) -> Result<Vec<String>, CliError> {
+/// `first` and the web addresses after it, up to an empty one. Those after `max`
+/// are not taken.
+fn ask_urls(first: Zeroizing<String>, mode: Mode, max: usize) -> Result<Vec<String>, CliError> {
     let label = match mode {
         Mode::Add => "Another web address (Enter for no more): ",
         Mode::Edit => "Another web address (Enter or - for no more): ",
@@ -633,7 +670,17 @@ fn ask_urls(first: Zeroizing<String>, mode: Mode) -> Result<Vec<String>, CliErro
     let mut urls = Vec::new();
     let mut url = mode.value(first);
     while !url.is_empty() {
-        urls.push(take(url));
+        if urls.len() < max {
+            urls.push(take(url));
+        } else {
+            // Asked again all the same: a pasted list may go on.
+            let max = safe(&max.to_string());
+            tell(&[
+                &"This one is left out: the item can have at most ",
+                &max,
+                &" web addresses.",
+            ])?;
+        }
         url = mode.value(ask_text(&label)?);
     }
     Ok(urls)
@@ -753,21 +800,23 @@ fn edit_password(password: &mut Zeroizing<String>) -> Result<bool, CliError> {
 }
 
 fn edit_urls(urls: &mut Vec<String>) -> Result<bool, CliError> {
+    // One from before there was a limit keeps what it has.
+    let max = MAX_ITEM_URLS.max(urls.len());
     if urls.is_empty() {
         let first = ask_text(&"Web address (Enter or - for none): ")?;
-        *urls = ask_urls(first, Mode::Edit)?;
+        *urls = ask_urls(first, Mode::Edit, max)?;
         return Ok(!urls.is_empty());
     }
     tell(&[&"Present web addresses:"])?;
     for url in &*urls {
-        tell(&[&"  ", &safe(url)])?;
+        tell(&[&"  ", &name(url)])?;
     }
     let label = "New web address (Enter keeps the present ones, - removes them all, an address \
                  replaces them all): ";
     match Answer::from(ask_text(&label)?) {
         Answer::Nothing => return Ok(false),
         Answer::Remove => urls.clear(),
-        Answer::New(first) => *urls = ask_urls(first, Mode::Edit)?,
+        Answer::New(first) => *urls = ask_urls(first, Mode::Edit, max)?,
     }
     Ok(true)
 }
@@ -876,10 +925,16 @@ fn edit_fields(fields: &mut Vec<CustomField>) -> Result<bool, CliError> {
     Ok(changed)
 }
 
-/// Asks for further custom fields. Returns whether there were any.
-fn ask_new_fields(fields: &mut Vec<CustomField>, mode: Mode) -> Result<bool, CliError> {
+/// Asks for further custom fields, up to `max` in all. Returns whether there were
+/// any.
+fn ask_new_fields(fields: &mut Vec<CustomField>, mode: Mode, max: usize) -> Result<bool, CliError> {
     let mut added = false;
     while confirm(&"Add a custom field? [y/N] ", false)? {
+        if fields.len() >= max {
+            let max = safe(&max.to_string());
+            tell(&[&"The item can have at most ", &max, &" custom fields."])?;
+            break;
+        }
         let name = ask_name("Field name: ", "the name cannot be empty")?;
         let hidden = confirm(&"Hide its value? [Y/n] ", true)?;
         let value = ask_value(hidden, mode)?;
@@ -1020,6 +1075,24 @@ mod tests {
             text.contains("nothing that `mpass get` could copy"),
             "{text}"
         );
+    }
+
+    /// No such secret can be stored any more, but an older vault, or a shared
+    /// one, may hold one.
+    #[test]
+    fn hostile_invalid_totp_secret_is_escaped() {
+        const HOSTILE: &str = "x\u{1b}]52;c;ZXZpbA==\u{7}\r\n\u{202e}y\u{200b}\u{8}";
+        let text = |reveal| {
+            let lines = secret_lines(&"TOTP:      ", HOSTILE, reveal, None);
+            let lines: Vec<_> = lines.iter().map(|line| line.text().to_owned()).collect();
+            lines
+        };
+        assert_eq!(text(false), [format!("TOTP:      {MASK}")]);
+        let escaped = r"x\u{1b}]52;c;ZXZpbA==\u{7}\u{d}\u{a}\u{202e}y\u{200b}\u{8}";
+        assert_eq!(text(true), [INEXACT, &format!("TOTP:      {escaped}")]);
+        // Nor does the error of `mpass totp` repeat it.
+        let error = totp::current(HOSTILE).err().unwrap();
+        assert_eq!(error.to_string(), "invalid TOTP secret");
     }
 
     #[test]
