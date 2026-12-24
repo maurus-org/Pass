@@ -1,0 +1,146 @@
+//! The commands, and what several of them need.
+
+pub mod r#gen;
+mod init;
+mod item;
+mod totp;
+mod vault;
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use maurus_core::{CoreError, DataDir, Session};
+
+use crate::cli::Command;
+use crate::error::CliError;
+use crate::prompt::{ANSWER_YES_OR_NO, print_to_tty, prompt_choice, prompt_secret};
+use crate::render::{Piece, join, safe};
+
+/// Runs a command. `warnings` are those of `harden_process`.
+pub fn run(command: Command, warnings: &[&'static str]) -> Result<(), CliError> {
+    match command {
+        Command::Init => init::init(warnings),
+        Command::EmergencyKit => init::emergency_kit(),
+        Command::Vault(command) => vault::run(command),
+        Command::Add(command) => item::add(command),
+        Command::List { query, vault } => item::list(query.as_deref(), vault.as_deref()),
+        Command::Show { item, reveal } => item::show(&item.item, reveal),
+        Command::Edit(item) => item::edit(&item.item),
+        Command::Rm(item) => item::rm(&item.item),
+        Command::Gen(args) => r#gen::run(&args),
+        Command::Totp(item) => totp::run(&item.item),
+    }
+}
+
+/// Whether there is a vault. Everything that can be wrong without the password
+/// being so is reported here, before it is asked for.
+///
+/// # Errors
+/// [`CoreError::Io`] if the directory is not private;
+/// [`CoreError::IncompleteInit`] if `vault.db` is missing but files that
+/// belong to one are there; [`CliError::NoSecretKey`]; errors of
+/// [`Session::check`].
+fn has_vault(dir: &mut DataDir) -> Result<bool, CliError> {
+    match dir.check_permissions() {
+        Ok(()) => {}
+        Err(CoreError::NotFound) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    let db = dir.db_path();
+    let secret_key = dir.secret_key_path();
+    if exists(&db)? {
+        Session::check(dir)?;
+        // Not secret, unlike what is in it: any `ls` shows it.
+        if !exists(&secret_key)? {
+            return Err(CliError::NoSecretKey(secret_key.display().to_string()));
+        }
+        return Ok(true);
+    }
+    let side = |suffix: &str| {
+        let mut name = OsString::from(&db);
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    for left in [secret_key, side("-wal"), side("-shm"), side("-journal")] {
+        if exists(&left)? {
+            return Err(CliError::Core(CoreError::IncompleteInit(format!(
+                "{} exists but there is no vault.db. If you had a vault here, it may have \
+                 been moved or lost: look for a backup of the data directory first. If an \
+                 earlier mpass init did not finish, move the file to another folder and run \
+                 mpass init again.",
+                left.display()
+            ))));
+        }
+    }
+    Ok(false)
+}
+
+/// Whether anything, a dangling symlink included, is at `path`.
+fn exists(path: &Path) -> Result<bool, CliError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(CliError::Io(format!(
+            "{}: {}",
+            path.display(),
+            error.kind()
+        ))),
+    }
+}
+
+/// Asks for the master password and opens the account.
+fn unlock() -> Result<Session, CliError> {
+    let mut dir = DataDir::resolve()?;
+    if !has_vault(&mut dir)? {
+        return Err(CliError::NoVault);
+    }
+    let password = again(|| prompt_secret(&"Master password: "))?;
+    Session::unlock(&dir, &password).map_err(|error| match error {
+        // Only here is it a matter of the password.
+        CoreError::Crypto => CliError::UnlockFailed,
+        // It was there a moment ago.
+        CoreError::NotFound => CliError::NoVault,
+        error => error.into(),
+    })
+}
+
+/// Asks again while an answer is not acceptable, saying why, so that a slip
+/// does not lose what was typed before. Ctrl-C ends it.
+fn again<T>(mut ask: impl FnMut() -> Result<T, CliError>) -> Result<T, CliError> {
+    loop {
+        match ask() {
+            Err(CliError::Usage(reason)) => tell(&[&safe(&reason)])?,
+            done => return done,
+        }
+    }
+}
+
+/// Refuses an empty name for an item or a vault, before the password.
+fn not_empty(name: &str, message: &'static str) -> Result<(), CliError> {
+    if name.trim().is_empty() {
+        return Err(CliError::Usage(message.to_owned()));
+    }
+    Ok(())
+}
+
+/// Writes a line to the terminal, as a part of the dialogue there.
+fn tell(parts: &[&dyn Piece]) -> Result<(), CliError> {
+    print_to_tty(&join(&[&join(parts), &"\n"]))
+}
+
+/// Asks a question with a default for Enter alone, but not for Ctrl-D. `question` ends in
+/// `[y/N] ` or `[Y/n] `.
+fn confirm(question: &impl Piece, default: bool) -> Result<bool, CliError> {
+    again(|| {
+        let answer = prompt_choice(question)?;
+        let answer = answer.map(|answer| answer.trim().to_lowercase());
+        match answer.as_deref() {
+            Some("") => Ok(default),
+            Some("y" | "yes") => Ok(true),
+            Some("n" | "no") => Ok(false),
+            _ => Err(CliError::Usage(ANSWER_YES_OR_NO.to_owned())),
+        }
+    })
+}

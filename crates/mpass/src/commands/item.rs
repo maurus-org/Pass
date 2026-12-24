@@ -1,0 +1,783 @@
+//! `add`, `list`, `show`, `edit` and `rm`.
+
+use maurus_core::{
+    CharsetOpts, CoreError, CustomField, ExposeSecret, ItemId, ItemKind, ItemSummary, ItemV1,
+    Session, StoredItem, VaultId, Zeroizing, generate_password,
+};
+
+use super::{again, confirm, not_empty, tell, totp, unlock, vault};
+use crate::cli::AddCommand;
+use crate::error::CliError;
+use crate::prompt::{prompt_choice, prompt_line, prompt_notes, prompt_secret};
+use crate::render::{
+    Label, MASK, Piece, join, print, quoted, safe, safe_lines, say, short, short_id, short_quoted,
+};
+
+pub const NO_ITEM_NAME: &str = "the item is empty: give an id prefix or a title";
+/// The vault that `add` uses if there are several and none is named.
+const DEFAULT_VAULT: &str = "Personal";
+
+pub fn add(command: AddCommand) -> Result<(), CliError> {
+    let (AddCommand::Login { vault, .. } | AddCommand::Note { vault }) = &command;
+    if let Some(vault) = vault {
+        vault::check_query(vault)?;
+    }
+    let mut session = unlock()?;
+    // Before the user types anything else.
+    let (vault_id, vault_name) = match vault {
+        Some(name) => vault::resolve(&mut session, name)?,
+        None => default_vault(session.list_vaults()?)?,
+    };
+    tell(&[
+        &"Adding to vault ",
+        &Label::vault(vault_id, &vault_name).line(),
+    ])?;
+
+    let generated = matches!(command, AddCommand::Login { generate: true, .. });
+    let title = ask_title("Title: ")?;
+    let (kind, notes) = match command {
+        AddCommand::Login { generate, .. } => {
+            let username = take(ask_text(&"Username (Enter for none): ")?);
+            let password = if generate {
+                generate_password(&CharsetOpts::default())?
+            } else {
+                ask_secret("Password (not shown as you type; Enter for none): ")?
+            };
+            let urls = ask_urls(ask_text(&"Web address (Enter for none): ")?, Mode::Add)?;
+            let totp = match ask_totp(
+                &"TOTP secret or otpauth:// link (not shown; Enter for none): ",
+                Mode::Add,
+            )? {
+                Answer::New(secret) => Some(secret),
+                Answer::Nothing | Answer::Remove => None,
+            };
+            let notes = if confirm(&"Add notes? [y/N] ", false)? {
+                ask_notes()?
+            } else {
+                Zeroizing::default()
+            };
+            let kind = ItemKind::Login {
+                username,
+                password,
+                urls,
+                totp,
+            };
+            (kind, notes)
+        }
+        AddCommand::Note { .. } => (ItemKind::Note, ask_notes()?),
+    };
+    let mut fields = Vec::new();
+    ask_new_fields(&mut fields, Mode::Add)?;
+
+    let item = ItemV1 {
+        title,
+        kind,
+        notes,
+        fields,
+    };
+    let id = save(|| session.add_item(vault_id, &item)).map_err(|error| match error {
+        CliError::Core(CoreError::NotFound) => CliError::NoMatch(
+            "the vault was deleted by another mpass meanwhile; nothing was saved".to_owned(),
+        ),
+        error => error,
+    })?;
+    say(&[&"Added ", &label(id, &item, Some(vault_name)).line()]);
+    if matches!(&item.kind, ItemKind::Login { password, .. } if password.is_empty()) {
+        say(&[
+            &"No password was stored with it. To add one: `mpass edit ",
+            &short_id(&id),
+            &"`",
+        ]);
+    }
+    if generated {
+        say(&[
+            &"Its password was generated. To see it: `mpass show ",
+            &short_id(&id),
+            &" --reveal`",
+        ]);
+    }
+    Ok(())
+}
+
+pub fn list(query: Option<&str>, vault: Option<&str>) -> Result<(), CliError> {
+    if let Some(vault) = vault {
+        vault::check_query(vault)?;
+    }
+    let mut session = unlock()?;
+    let vault = match vault {
+        Some(name) => Some(vault::resolve(&mut session, name)?),
+        None => None,
+    };
+    let items = session.list_items(vault.as_ref().map(|(id, _)| *id), query)?;
+    if items.is_empty() {
+        if query.is_some() {
+            return print(&[&"No item matches."]);
+        }
+        if let Some((id, name)) = &vault {
+            return print(&[
+                &"No items in vault ",
+                &Label::vault(*id, name).line(),
+                &" yet. Add one with `mpass add login --vault ",
+                &short_id(id),
+                &"`.",
+            ]);
+        }
+        let vaults = session.list_vaults()?;
+        return print(&[if vaults.is_empty() {
+            &"No vaults. Create one with `mpass vault create NAME`."
+        } else if default_vault(vaults).is_ok() {
+            &"No items yet. Add one with `mpass add login`."
+        } else {
+            &"No items yet. Add one with `mpass add login --vault VAULT`; `mpass vault list` \
+              shows the vaults."
+        }]);
+    }
+    for item in &items {
+        let texts = std::iter::once(&item.title)
+            .chain(item.username.iter().filter(|name| !name.is_empty()))
+            .chain(&item.urls);
+        let columns: Vec<_> = texts.map(|text| join(&[&"  ", &safe(text)])).collect();
+        let columns: Vec<&dyn Piece> = columns.iter().map(|column| column as _).collect();
+        print(&[&short_id(&item.id), &join(&columns)])?;
+    }
+    Ok(())
+}
+
+pub fn show(query: &str, reveal: bool) -> Result<(), CliError> {
+    not_empty(query, NO_ITEM_NAME)?;
+    let mut session = unlock()?;
+    let Found { id, stored, label } = find(&mut session, query)?;
+    // Every field is named here, so that a new one cannot be forgotten.
+    let ItemV1 {
+        title,
+        kind,
+        notes,
+        fields,
+    } = &stored.item;
+    print(&[&"Id:        ", &short_id(&id)])?;
+    print(&[&"Title:     ", &safe(title)])?;
+    if let ItemKind::Login { username, .. } = kind
+        && !username.is_empty()
+    {
+        print(&[&"Username:  ", &safe(username)])?;
+    }
+    if let Some(vault) = &label.vault {
+        print(&[&"Vault:     ", &safe(vault)])?;
+    }
+    match kind {
+        ItemKind::Login {
+            username: _,
+            password,
+            urls,
+            totp,
+        } => {
+            if !password.is_empty() {
+                show_secret(&"Password:  ", password, reveal)?;
+            }
+            for url in urls {
+                print(&[&"Address:   ", &safe(url)])?;
+            }
+            if let Some(secret) = totp {
+                show_secret(&"TOTP:      ", secret, reveal)?;
+            }
+        }
+        ItemKind::Note => {}
+    }
+    for CustomField {
+        name,
+        value,
+        hidden,
+    } in fields
+    {
+        let label = join(&[&"Field ", &quoted(name), &": "]);
+        if *hidden {
+            show_secret(&label, value, reveal)?;
+        } else {
+            print(&[&label, &safe(value)])?;
+        }
+    }
+    // Last, so that no line of them can pass for another field.
+    if !notes.is_empty() {
+        if reveal {
+            let text = safe_lines(notes);
+            if !text.is_exact() {
+                print(&[&INEXACT])?;
+            }
+            print(&[&"Notes:\n", &text])?;
+        } else {
+            print(&[&"Notes:     ", &MASK])?;
+        }
+    }
+    Ok(())
+}
+
+const INEXACT: &str = "(What follows is not the exact value: it holds characters that cannot be \
+                       shown, written here as \\u{..})";
+
+fn show_secret(label: &dyn Piece, value: &str, reveal: bool) -> Result<(), CliError> {
+    if !reveal {
+        return print(&[label, &MASK]);
+    }
+    let text = safe(value);
+    if !text.is_exact() {
+        print(&[&INEXACT])?;
+    }
+    print(&[label, &text])
+}
+
+/// Changes an item. In every question, Enter alone keeps what is there and `-`
+/// removes it, so that no stray key loses anything.
+pub fn edit(query: &str) -> Result<(), CliError> {
+    not_empty(query, NO_ITEM_NAME)?;
+    let mut session = unlock()?;
+    let Found { id, stored, label } = find(&mut session, query)?;
+    let StoredItem {
+        mut item,
+        vault,
+        revision,
+    } = stored;
+    tell(&[&"Editing ", &label.line()])?;
+
+    let mut changed = edit_title(&mut item.title)?;
+    if let ItemKind::Login {
+        username,
+        password,
+        urls,
+        totp,
+    } = &mut item.kind
+    {
+        changed |= edit_username(username)?;
+        changed |= edit_password(password)?;
+        changed |= edit_urls(urls)?;
+        changed |= edit_totp(totp)?;
+    }
+    changed |= edit_notes(&mut item.notes)?;
+    changed |= edit_fields(&mut item.fields)?;
+    changed |= ask_new_fields(&mut item.fields, Mode::Edit)?;
+    if !changed {
+        say(&[&"Nothing changed."]);
+        return Ok(());
+    }
+
+    match save(|| session.update_item(id, revision, &item)) {
+        Ok(()) => {
+            say(&[&"Saved ", &self::label(id, &item, label.vault).line()]);
+            Ok(())
+        }
+        Err(CliError::Core(CoreError::Changed)) => Err(CliError::Conflict(format!(
+            "{} was changed by another mpass while you were editing; nothing was saved. Look at \
+             it and try again.",
+            label.short_name().text()
+        ))),
+        Err(CliError::Core(CoreError::NotFound)) => {
+            let vault_is_there = session
+                .list_vaults()?
+                .iter()
+                .any(|(present, _)| *present == vault);
+            let what = if vault_is_there {
+                "the item was deleted by another mpass meanwhile; nothing was saved"
+            } else {
+                "the item and its vault were deleted by another mpass meanwhile; nothing was saved"
+            };
+            Err(CliError::NoMatch(what.to_owned()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub fn rm(query: &str) -> Result<(), CliError> {
+    not_empty(query, NO_ITEM_NAME)?;
+    let mut session = unlock()?;
+    let Found { id, stored, label } = find(&mut session, query)?;
+    if !confirm(&join(&[&"Delete ", &label.line(), &"? [y/N] "]), false)? {
+        return Err(CliError::Cancelled);
+    }
+    session
+        .delete_item(id, stored.revision)
+        .map_err(|error| match error {
+            CoreError::Changed => CliError::Conflict(format!(
+                "{} was changed by another mpass meanwhile; nothing was deleted. Look at it and \
+                 try again.",
+                label.short_name().text()
+            )),
+            CoreError::NotFound => {
+                CliError::NoMatch("the item was already deleted by another mpass".to_owned())
+            }
+            error => error.into(),
+        })?;
+    say(&[&"Deleted ", &label.line()]);
+    Ok(())
+}
+
+/// Saves what the user has typed. While another program keeps the vault busy,
+/// offers to try again, so that it is not lost.
+fn save<T>(mut write: impl FnMut() -> Result<T, CoreError>) -> Result<T, CliError> {
+    loop {
+        match write() {
+            Err(CoreError::Busy) => {
+                tell(&[&"The vault is busy: another program is using it. Nothing is saved yet."])?;
+                if !confirm(&"Try again? [Y/n] ", true)? {
+                    return Err(CliError::Conflict(
+                        "the vault is busy; nothing was saved".to_owned(),
+                    ));
+                }
+            }
+            done => return Ok(done?),
+        }
+    }
+}
+
+/// An item as it is stored, and how to call it.
+pub struct Found {
+    pub id: ItemId,
+    pub stored: StoredItem,
+    pub label: Label,
+}
+
+/// The item that `query` names.
+pub fn find(session: &mut Session, query: &str) -> Result<Found, CliError> {
+    let no_item =
+        || CliError::NoMatch("no item matches: `mpass list` shows what there is".to_owned());
+    let id = match session.resolve_item(query) {
+        Ok(id) => id,
+        Err(CoreError::NotFound) => return Err(no_item()),
+        Err(CoreError::Ambiguous(items)) => {
+            let vaults = session.list_vaults()?;
+            let label = |item: ItemSummary| Label {
+                id: item.id,
+                name: item.title,
+                username: item.username,
+                vault: vault_name(&vaults, item.vault),
+            };
+            return Err(CliError::Ambiguous(items.into_iter().map(label).collect()));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let stored = match session.get_item(id) {
+        // Deleted since.
+        Err(CoreError::NotFound) => return Err(no_item()),
+        stored => stored?,
+    };
+    let vault = vault_name(&session.list_vaults()?, stored.vault);
+    let label = label(id, &stored.item, vault);
+    Ok(Found { id, stored, label })
+}
+
+fn label(id: ItemId, item: &ItemV1, vault: Option<String>) -> Label {
+    Label {
+        id,
+        name: item.title.clone(),
+        username: match &item.kind {
+            ItemKind::Login { username, .. } => Some(username.clone()),
+            ItemKind::Note => None,
+        },
+        vault,
+    }
+}
+
+fn vault_name(vaults: &[(VaultId, String)], id: VaultId) -> Option<String> {
+    let found = vaults.iter().find(|vault| vault.0 == id);
+    found.map(|(_, name)| name.clone())
+}
+
+/// The vault for a new item if none is named: the only one there is, or of
+/// several the one that has the name `init` gives, if exactly one has.
+fn default_vault(mut vaults: Vec<(VaultId, String)>) -> Result<(VaultId, String), CliError> {
+    if vaults.is_empty() {
+        return Err(CliError::Usage(
+            "there is no vault: create one with `mpass vault create NAME`".to_owned(),
+        ));
+    }
+    if vaults.len() == 1 {
+        return Ok(vaults.remove(0));
+    }
+    let is_default = |name: &str| name.to_lowercase() == DEFAULT_VAULT.to_lowercase();
+    match vaults.iter().filter(|(_, name)| is_default(name)).count() {
+        0 => Err(CliError::WhichVault(
+            "there are several vaults, and none is called “Personal”: choose one with --vault",
+            vault::labels(&vaults),
+        )),
+        1 => {
+            vaults.retain(|(_, name)| is_default(name));
+            Ok(vaults.remove(0))
+        }
+        _ => {
+            vaults.retain(|(_, name)| is_default(name));
+            Err(CliError::WhichVault(
+                "more than one vault is called “Personal”: choose one with --vault and its id \
+                 prefix",
+                vault::labels(&vaults),
+            ))
+        }
+    }
+}
+
+/// A line, without surrounding spaces. May be empty.
+fn ask_text(label: &impl Piece) -> Result<Zeroizing<String>, CliError> {
+    let line = again(|| prompt_line(label))?;
+    Ok(Zeroizing::new(line.trim().to_owned()))
+}
+
+/// Moves the text out without a copy, for the parts of an item that are not
+/// kept in wiped memory.
+fn take(mut text: Zeroizing<String>) -> String {
+    std::mem::take(&mut *text)
+}
+
+fn ask_title(label: &'static str) -> Result<String, CliError> {
+    ask_name(label, "the title cannot be empty")
+}
+
+/// A line that may not be empty.
+fn ask_name(label: &'static str, if_empty: &'static str) -> Result<String, CliError> {
+    again(|| match ask_text(&label)? {
+        text if text.is_empty() => Err(CliError::Usage(if_empty.to_owned())),
+        text => Ok(take(text)),
+    })
+}
+
+/// A secret exactly as typed, but only spaces count as nothing. May be empty.
+fn ask_secret(label: &'static str) -> Result<Zeroizing<String>, CliError> {
+    let secret = again(|| prompt_secret(&label))?;
+    let text = secret.expose_secret();
+    if text.trim().is_empty() {
+        return Ok(Zeroizing::default());
+    }
+    // Allocated at its full size.
+    Ok(Zeroizing::new(text.to_owned()))
+}
+
+fn ask_notes() -> Result<Zeroizing<String>, CliError> {
+    prompt_notes(&"Notes:")
+}
+
+/// Which command asks. In `edit`, `-` means "none" at every question for a
+/// value, and never is one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Add,
+    Edit,
+}
+
+impl Mode {
+    /// `text`, or nothing if it is a `-` that means so.
+    fn value(self, text: Zeroizing<String>) -> Zeroizing<String> {
+        if self == Self::Edit && text.trim() == "-" {
+            return Zeroizing::default();
+        }
+        text
+    }
+}
+
+/// `first` and the web addresses after it, up to an empty one.
+fn ask_urls(first: Zeroizing<String>, mode: Mode) -> Result<Vec<String>, CliError> {
+    let label = match mode {
+        Mode::Add => "Another web address (Enter for no more): ",
+        Mode::Edit => "Another web address (Enter or - for no more): ",
+    };
+    let mut urls = Vec::new();
+    let mut url = mode.value(first);
+    while !url.is_empty() {
+        urls.push(take(url));
+        url = mode.value(ask_text(&label)?);
+    }
+    Ok(urls)
+}
+
+/// What to do with a value that is there, or may be.
+enum Answer {
+    /// Enter alone: leave it as it is.
+    Nothing,
+    /// `-`.
+    Remove,
+    New(Zeroizing<String>),
+}
+
+impl Answer {
+    fn from(text: Zeroizing<String>) -> Self {
+        match text.trim() {
+            "" => Self::Nothing,
+            "-" => Self::Remove,
+            _ => Self::New(text),
+        }
+    }
+}
+
+/// Asks for a TOTP secret until it is a valid one, and shows its present code:
+/// a secret has no checksum, so this is how a typo is noticed.
+fn ask_totp(label: &impl Piece, mode: Mode) -> Result<Answer, CliError> {
+    again(|| {
+        let typed = prompt_secret(label)?;
+        let text = typed.expose_secret().trim();
+        if text.is_empty() {
+            return Ok(Answer::Nothing);
+        }
+        if mode == Mode::Edit && text == "-" {
+            return Ok(Answer::Remove);
+        }
+        let (code, lasts) = totp::current(text).map_err(|error| match error {
+            CliError::Core(CoreError::InvalidInput(what)) => CliError::Usage(format!(
+                "{what}: it should be 16 or more letters and digits from 2 to 7, or a link \
+                 starting with otpauth://totp/"
+            )),
+            error => error,
+        })?;
+        let advice = match mode {
+            Mode::Add => "correct it with `mpass edit`. `mpass totp` shows later codes.",
+            Mode::Edit => {
+                "press Ctrl-C now, which leaves the item as it was. Once this is saved, `mpass \
+                 totp` shows later codes."
+            }
+        };
+        tell(&[
+            &"Code now: ",
+            &safe(&code),
+            &" (",
+            &lasts,
+            &"). Compare it with the site, or enter it there. If it is wrong, so is the secret: ",
+            &advice,
+        ])?;
+        Ok(Answer::New(Zeroizing::new(text.to_owned())))
+    })
+}
+
+// The functions below ask about one part of an item each, and return whether it
+// changed. Replaced secrets are wiped as they are dropped.
+
+fn edit_title(title: &mut String) -> Result<bool, CliError> {
+    let label = join(&[
+        &"Title [",
+        &short(title),
+        &"] (Enter keeps it; it cannot be removed): ",
+    ]);
+    again(|| match Answer::from(ask_text(&label)?) {
+        Answer::Nothing => Ok(false),
+        Answer::Remove => Err(CliError::Usage("an item needs a title".to_owned())),
+        Answer::New(new) => {
+            *title = take(new);
+            Ok(true)
+        }
+    })
+}
+
+fn edit_username(username: &mut String) -> Result<bool, CliError> {
+    if username.is_empty() {
+        let new = ask_text(&"Username (Enter or - for none): ")?;
+        *username = take(Mode::Edit.value(new));
+        return Ok(!username.is_empty());
+    }
+    let label = join(&[
+        &"Username [",
+        &short(username),
+        &"] (Enter keeps it, - removes it): ",
+    ]);
+    match Answer::from(ask_text(&label)?) {
+        Answer::Nothing => return Ok(false),
+        Answer::Remove => username.clear(),
+        Answer::New(new) => *username = take(new),
+    }
+    Ok(true)
+}
+
+fn edit_password(password: &mut Zeroizing<String>) -> Result<bool, CliError> {
+    if password.is_empty() {
+        let new = ask_secret("Password (not shown as you type; Enter or - for none): ")?;
+        *password = Mode::Edit.value(new);
+        return Ok(!password.is_empty());
+    }
+    let label = "New password (not shown; Enter keeps the present one, - removes it): ";
+    match Answer::from(ask_secret(label)?) {
+        Answer::Nothing => return Ok(false),
+        Answer::Remove => {
+            *password = Zeroizing::default();
+            tell(&[&"The password will be removed when you save."])?;
+        }
+        Answer::New(new) => *password = new,
+    }
+    Ok(true)
+}
+
+fn edit_urls(urls: &mut Vec<String>) -> Result<bool, CliError> {
+    if urls.is_empty() {
+        let first = ask_text(&"Web address (Enter or - for none): ")?;
+        *urls = ask_urls(first, Mode::Edit)?;
+        return Ok(!urls.is_empty());
+    }
+    tell(&[&"Present web addresses:"])?;
+    for url in &*urls {
+        tell(&[&"  ", &safe(url)])?;
+    }
+    let label = "New web address (Enter keeps the present ones, - removes them all, an address \
+                 replaces them all): ";
+    match Answer::from(ask_text(&label)?) {
+        Answer::Nothing => return Ok(false),
+        Answer::Remove => urls.clear(),
+        Answer::New(first) => *urls = ask_urls(first, Mode::Edit)?,
+    }
+    Ok(true)
+}
+
+fn edit_totp(totp: &mut Option<Zeroizing<String>>) -> Result<bool, CliError> {
+    let label = if totp.is_some() {
+        "New TOTP secret or otpauth:// link (not shown; Enter keeps the present one, - removes \
+         it): "
+    } else {
+        "TOTP secret or otpauth:// link (not shown; Enter or - for none): "
+    };
+    match ask_totp(&label, Mode::Edit)? {
+        Answer::Nothing => return Ok(false),
+        Answer::Remove if totp.is_none() => return Ok(false),
+        Answer::Remove => {
+            *totp = None;
+            tell(&[&"The TOTP secret will be removed when you save."])?;
+        }
+        Answer::New(secret) => *totp = Some(secret),
+    }
+    Ok(true)
+}
+
+fn edit_notes(notes: &mut Zeroizing<String>) -> Result<bool, CliError> {
+    if notes.is_empty() {
+        if confirm(&"Add notes? [y/N] ", false)? {
+            *notes = ask_notes()?;
+        }
+        return Ok(!notes.is_empty());
+    }
+    match ask_change(&"Notes (Enter keeps them, - removes them, c replaces them all): ")? {
+        Change::Keep => Ok(false),
+        Change::Remove => {
+            *notes = Zeroizing::default();
+            tell(&[&"The notes will be removed when you save."])?;
+            Ok(true)
+        }
+        Change::Replace => {
+            let new = ask_notes()?;
+            if new.trim().is_empty() {
+                tell(&[&"Nothing was typed: the present notes are kept."])?;
+                return Ok(false);
+            }
+            *notes = new;
+            Ok(true)
+        }
+    }
+}
+
+enum Change {
+    Keep,
+    Remove,
+    Replace,
+}
+
+fn ask_change(label: &impl Piece) -> Result<Change, CliError> {
+    again(|| {
+        let answer = prompt_choice(label)?;
+        match answer.as_ref().map(|answer| answer.trim()) {
+            Some("") => Ok(Change::Keep),
+            Some("-") => Ok(Change::Remove),
+            Some("c" | "C") => Ok(Change::Replace),
+            _ => Err(CliError::Usage(
+                "Please press only Enter, or type - or c; Ctrl-C cancels.".to_owned(),
+            )),
+        }
+    })
+}
+
+/// Goes through the existing custom fields.
+fn edit_fields(fields: &mut Vec<CustomField>) -> Result<bool, CliError> {
+    let mut changed = false;
+    let mut kept = Vec::with_capacity(fields.len());
+    for mut field in std::mem::take(fields) {
+        let name = short_quoted(&field.name);
+        let label = join(&[
+            &"Field ",
+            &name,
+            &" (Enter keeps it, - removes it, c changes its value): ",
+        ]);
+        let answer = match ask_change(&label)? {
+            Change::Keep => Answer::Nothing,
+            Change::Remove => Answer::Remove,
+            Change::Replace if field.hidden => Answer::from(ask_secret(
+                "New value (not shown; Enter keeps the present one, - removes the field): ",
+            )?),
+            Change::Replace => Answer::from(ask_text(
+                &"New value (Enter keeps the present one, - removes the field): ",
+            )?),
+        };
+        match answer {
+            Answer::Nothing => {}
+            Answer::Remove => {
+                tell(&[&"The field ", &name, &" will be removed when you save."])?;
+                changed = true;
+                continue;
+            }
+            Answer::New(value) => {
+                field.value = value;
+                changed = true;
+            }
+        }
+        kept.push(field);
+    }
+    *fields = kept;
+    Ok(changed)
+}
+
+/// Asks for further custom fields. Returns whether there were any.
+fn ask_new_fields(fields: &mut Vec<CustomField>, mode: Mode) -> Result<bool, CliError> {
+    let mut added = false;
+    while confirm(&"Add a custom field? [y/N] ", false)? {
+        let name = ask_name("Field name: ", "the name cannot be empty")?;
+        let hidden = confirm(&"Hide its value? [Y/n] ", true)?;
+        let value = ask_value(hidden, mode)?;
+        fields.push(CustomField {
+            name,
+            value,
+            hidden,
+        });
+        added = true;
+    }
+    Ok(added)
+}
+
+fn ask_value(hidden: bool, mode: Mode) -> Result<Zeroizing<String>, CliError> {
+    let value = match (hidden, mode) {
+        (true, Mode::Add) => ask_secret("Value (not shown as you type; Enter leaves it empty): ")?,
+        (true, Mode::Edit) => {
+            ask_secret("Value (not shown as you type; Enter or - leaves it empty): ")?
+        }
+        (false, Mode::Add) => ask_text(&"Value (Enter leaves it empty): ")?,
+        (false, Mode::Edit) => ask_text(&"Value (Enter or - leaves it empty): ")?,
+    };
+    Ok(mode.value(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use maurus_core::Id;
+
+    use super::*;
+
+    /// Names are unique only within an account: a shared vault may have any.
+    #[test]
+    fn default_vault_is_the_only_one_or_the_only_personal() {
+        let vault = |id: u8, name: &str| (Id([id; 16]), name.to_owned());
+        let shown = |result: Result<_, CliError>| match result {
+            Err(CliError::WhichVault(why, labels)) => (why, labels.len()),
+            other => panic!("{other:?}"),
+        };
+        let vaults = vec![vault(1, "Work"), vault(2, "personal")];
+        assert_eq!(default_vault(vaults), Ok(vault(2, "personal")));
+
+        let vaults = vec![vault(1, "Personal"), vault(2, "PERSONAL"), vault(3, "Work")];
+        let (why, listed) = shown(default_vault(vaults));
+        assert!(why.starts_with("more than one vault"), "{why}");
+        assert_eq!(listed, 2);
+
+        let (why, listed) = shown(default_vault(vec![vault(1, "Work"), vault(2, "Home")]));
+        assert!(why.contains("none is called"), "{why}");
+        assert_eq!(listed, 2);
+
+        // The only one is used, whatever its name.
+        assert_eq!(default_vault(vec![vault(1, "Work")]), Ok(vault(1, "Work")));
+        assert!(matches!(default_vault(vec![]), Err(CliError::Usage(_))));
+    }
+}

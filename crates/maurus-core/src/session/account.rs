@@ -187,6 +187,19 @@ impl Session {
         Ok((session, secret_key))
     }
 
+    /// Whether `dir` holds an account, as far as can be told without the
+    /// password: so that a problem [`Session::unlock`] would find anyway can
+    /// be reported before the password is asked for. Does not look for the
+    /// Secret Key file.
+    ///
+    /// # Errors
+    /// As [`Session::unlock`], but never [`CoreError::Crypto`].
+    pub fn check(dir: &DataDir) -> Result<(), CoreError> {
+        let mut dir = dir.clone();
+        dir.check_permissions()?;
+        open_database(&dir.db_path()).map(drop)
+    }
+
     /// Opens the account in `dir` with the master password and the Secret Key
     /// in its `secret-key` file.
     ///
@@ -202,15 +215,15 @@ impl Session {
     /// [`CoreError::OutOfMemory`] if the memory for the key derivation cannot
     /// be allocated, whatever the password;
     /// [`CoreError::IncompleteInit`] for a database with neither an account
-    /// nor any vault data; [`CoreError::Integrity`] for one that has only lost
+    /// nor any vault data, or an empty file; [`CoreError::UnsupportedVersion`];
+    /// [`CoreError::Integrity`] for one that has only lost
     /// the account, or for stored parameters out of range;
     /// [`CoreError::NotFound`] if there is no data directory or database;
     /// [`CoreError::Io`] for insecure permissions.
     pub fn unlock(dir: &DataDir, password: &SecretString) -> Result<Session, CoreError> {
         let mut dir = dir.clone();
         dir.check_permissions()?;
-        let mut store = Store::open(&dir.db_path())?;
-        let account = load_account(&mut store, &dir.db_path())?;
+        let (store, account) = open_database(&dir.db_path())?;
         account.kdf.validate().map_err(|_| {
             CoreError::Integrity("stored key derivation parameters are out of range")
         })?;
@@ -319,6 +332,16 @@ impl Session {
     }
 }
 
+/// Opens an existing database and reads its account.
+fn open_database(db_path: &Path) -> Result<(Store, AccountRow), CoreError> {
+    if fs::symlink_metadata(db_path).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+        return Err(no_account(db_path));
+    }
+    let mut store = Store::open(db_path)?;
+    let account = load_account(&mut store, db_path)?;
+    Ok((store, account))
+}
+
 /// The account of an existing database.
 ///
 /// A database without one is only an unfinished `init`, which is safe to set
@@ -335,14 +358,18 @@ fn load_account(store: &mut Store, db_path: &Path) -> Result<AccountRow, CoreErr
                 "the account is missing but vault data is present",
             ));
         }
-        Err(CoreError::IncompleteInit(format!(
-            "{} is empty. If you had a vault here, look for a backup of the data \
-             directory first. Otherwise an earlier mpass init may not have \
-             finished: move this file, and secret-key next to it if there is one, \
-             to another folder and run mpass init again.",
-            db_path.display()
-        )))
+        Err(no_account(db_path))
     })
+}
+
+fn no_account(db_path: &Path) -> CoreError {
+    CoreError::IncompleteInit(format!(
+        "{} is empty. If you had a vault here, look for a backup of the data \
+         directory first. Otherwise an earlier mpass init may not have \
+         finished: move this file, and secret-key next to it if there is one, \
+         to another folder and run mpass init again.",
+        db_path.display()
+    ))
 }
 
 /// Derives the keys and unseals the account. Every failure is the same
@@ -417,11 +444,13 @@ fn exists(path: &Path) -> Result<bool, CoreError> {
 /// Secret Key file. Removes nothing.
 fn refuse_existing(db_path: &Path, sk_path: &Path) -> Result<(), CoreError> {
     if exists(db_path)? {
-        let account =
-            Store::open(db_path).map(|mut store| load_account(&mut store, db_path).map(drop));
-        return Err(match account {
-            // The database is ours, but without an account.
-            Ok(Err(error @ (CoreError::IncompleteInit(_) | CoreError::Integrity(_)))) => error,
+        return Err(match open_database(db_path) {
+            // Not a vault that can be used.
+            Err(
+                error @ (CoreError::IncompleteInit(_)
+                | CoreError::Integrity(_)
+                | CoreError::UnsupportedVersion),
+            ) => error,
             _ => CoreError::Io(format!("{} already exists", db_path.display())),
         });
     }

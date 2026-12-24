@@ -9,7 +9,13 @@
 //! at the start of a line; after other characters it does nothing by itself, and
 //! a second one cancels. Ctrl-Z does not suspend: it is taken as a control
 //! character, for which the line is refused on Enter. So the terminal is always
-//! restored, and the caller drops its secrets and closes the session. A signal sent from elsewhere (`kill`) still
+//! restored, and the caller drops its secrets and closes the session. Only text
+//! of several lines is different: there Ctrl-D ends the text. The terminal keeps
+//! the order of what it is given, so a Ctrl-D pressed after a paste comes after
+//! all of it, however slowly it arrives; a mark within the text could not do
+//! that. A terminal that has gone also reads as an end, and is told apart.
+//!
+//! A signal sent from elsewhere (`kill`) still
 //! ends the process at once; if that happens during a prompt without echo, the
 //! echo stays off until the shell or `stty sane` turns it on.
 //!
@@ -34,11 +40,13 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use rustix::termios::{
-    InputModes, LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
+    InputModes, LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush,
+    tcgetattr, tcsetattr,
 };
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::CliError;
+use crate::render::{Piece, Safe, join, safe, short_quoted};
 
 /// Common passwords of at least [`MIN_PASSWORD_CHARS`] characters, one a line,
 /// folded as by [`fold`], sorted. See `data/README.md`.
@@ -50,22 +58,34 @@ const MIN_PASSWORD_CHARS: usize = 12;
 const MAX_LINE: usize = 4094;
 
 const TTY: &str = "/dev/tty";
+/// Bytes of a refused line that are looked at to name it. More than is shown.
+const START: usize = 200;
 /// How often the terminal's settings are checked during a prompt: 200 ms.
 const CHECK_INTERVAL: Timespec = Timespec {
     tv_sec: 0,
     tv_nsec: 200_000_000,
 };
+/// Said after an answer to a yes or no question that is none.
+pub const ANSWER_YES_OR_NO: &str = "Please answer y or n; Ctrl-C cancels.";
+/// How notes end.
+const HOW_TO_END: &str = "End with Ctrl-D on an empty line, or press it twice after text; Ctrl-C \
+                          cancels.";
+/// Line numbers listed when lines were left out.
+const LISTED_LINES: usize = 10;
 const CTRL_C: u8 = 0x03;
+const CTRL_D: u8 = 0x04;
 const CTRL_BACKSLASH: u8 = 0x1c;
 
-/// Asks for a secret without showing it. `label` is written as it is.
+/// Asks for a secret without showing it.
 ///
 /// # Errors
 /// [`CliError::NoTty`] without a terminal, [`CliError::Cancelled`],
 /// [`CliError::Usage`] if the answer is longer than 4094 bytes, not UTF-8 or
 /// has control characters (such as an arrow key), [`CliError::Io`].
-pub fn prompt_secret(label: &str) -> Result<SecretString, CliError> {
-    with_tty(Echo::Off, |input, output| ask_secret(input, output, label))
+pub fn prompt_secret(label: &impl Piece) -> Result<SecretString, CliError> {
+    with_tty(Echo::Off, |input, output| {
+        ask_secret(input, output, label.text())
+    })
 }
 
 /// Asks for a new master password or export passphrase, twice, without
@@ -74,37 +94,58 @@ pub fn prompt_secret(label: &str) -> Result<SecretString, CliError> {
 /// # Errors
 /// [`CliError::Usage`] if it is shorter than 12 characters, on the list of
 /// common passwords, or not repeated exactly; else as [`prompt_secret`].
-pub fn prompt_new_password(label: &str) -> Result<SecretString, CliError> {
+pub fn prompt_new_password(label: &impl Piece) -> Result<SecretString, CliError> {
     with_tty(Echo::Off, |input, output| {
-        ask_new_password(input, output, label)
+        ask_new_password(input, output, label.text())
     })
 }
 
-/// Asks for one line that is not secret: it is shown while typed.
+/// Asks for one line that is shown while typed. Wiped all the same: it can be
+/// a part of the Secret Key.
 ///
 /// # Errors
 /// As [`prompt_secret`].
-pub fn prompt_line(label: &str) -> Result<String, CliError> {
-    with_tty(Echo::On, |input, output| ask_line(input, output, label))
+pub fn prompt_line(label: &impl Piece) -> Result<Zeroizing<String>, CliError> {
+    prompt_choice(label)?.ok_or(CliError::Cancelled)
 }
 
-/// Asks for text of several lines, ended by a line holding only `.`. It is
-/// shown while typed, because long text cannot be typed blind; the prompt
-/// says so. There is no newline after the last line.
+/// [`prompt_line`] for a choice, such as yes or no. Returns `None` for Ctrl-D,
+/// which is no answer: ask again. Such a question can follow notes, which end
+/// with Ctrl-D, and one too many must not throw them away. A terminal that has
+/// hung up is [`CliError::Cancelled`] here too, never `None`.
 ///
 /// # Errors
-/// [`CliError::Usage`] if the text is too long for an item; else as
-/// [`prompt_secret`], except that tabs are accepted.
-pub fn prompt_notes(label: &str) -> Result<Zeroizing<String>, CliError> {
-    with_tty(Echo::On, |input, output| ask_notes(input, output, label))
+/// As [`prompt_secret`].
+pub fn prompt_choice(label: &impl Piece) -> Result<Option<Zeroizing<String>>, CliError> {
+    with_tty(Echo::On, |input, output| {
+        ask_choice(input, output, label.text())
+    })
+}
+
+/// Asks for text of several lines, ended by Ctrl-D: once on an empty line, else
+/// twice. It is shown while typed, because long text cannot be typed blind; the
+/// prompt says so. There is no newline after the last line. Tabs are accepted.
+///
+/// A line that cannot be accepted is left out alone. At the end the user is told
+/// which, and asked whether the text is wanted without them, and else can go on
+/// typing. Not before: the last line of a paste may still be unfinished, and
+/// what is typed in reply would be added to it.
+///
+/// # Errors
+/// As [`prompt_secret`], but never [`CliError::Usage`]. If the terminal goes
+/// away, [`CliError::Cancelled`], never the text so far.
+pub fn prompt_notes(label: &impl Piece) -> Result<Zeroizing<String>, CliError> {
+    with_tty(Echo::On, |input, output| {
+        ask_notes(input, output, label.text())
+    })
 }
 
 /// Writes `text` to the terminal, wherever standard output goes.
 ///
 /// # Errors
 /// [`CliError::NoTty`] without a terminal, [`CliError::Io`].
-pub fn print_to_tty(text: &str) -> Result<(), CliError> {
-    print_to(Path::new(TTY), text)
+pub fn print_to_tty(text: &impl Piece) -> Result<(), CliError> {
+    print_to(Path::new(TTY), text.text())
 }
 
 fn print_to(tty: &Path, text: &str) -> Result<(), CliError> {
@@ -184,6 +225,7 @@ impl<'tty> PromptMode<'tty> {
             .remove(LocalModes::ISIG | LocalModes::ECHONL);
         during.special_codes[SpecialCodeIndex::VEOL] = CTRL_C;
         during.special_codes[SpecialCodeIndex::VEOL2] = CTRL_BACKSLASH;
+        during.special_codes[SpecialCodeIndex::VEOF] = CTRL_D;
 
         // Exists before the change, so that a half-made one is undone.
         let mode = Self {
@@ -218,9 +260,13 @@ impl<'tty> PromptMode<'tty> {
         let now = tcgetattr(self.tty)?;
         Ok(now.input_modes & input == self.during.input_modes & input
             && now.local_modes & local == self.during.local_modes & local
-            && [SpecialCodeIndex::VEOL, SpecialCodeIndex::VEOL2]
-                .into_iter()
-                .all(|code| now.special_codes[code] == self.during.special_codes[code]))
+            && [
+                SpecialCodeIndex::VEOL,
+                SpecialCodeIndex::VEOL2,
+                SpecialCodeIndex::VEOF,
+            ]
+            .into_iter()
+            .all(|code| now.special_codes[code] == self.during.special_codes[code]))
     }
 
     /// Puts the settings back if something else changed them.
@@ -238,6 +284,30 @@ impl<'tty> PromptMode<'tty> {
     }
 }
 
+/// Input of which the part already typed can be dropped.
+trait Typed: BufRead {
+    /// Drops what was typed before now, as every prompt does when it begins.
+    fn drop_typed(&mut self) -> Result<(), CliError>;
+}
+
+impl Typed for WipedReader<&PromptMode<'_>> {
+    fn drop_typed(&mut self) -> Result<(), CliError> {
+        (self.start, self.end) = (0, 0);
+        tcflush(self.inner.tty, QueueSelector::IFlush).map_err(|e| io_error(&e.into()))
+    }
+}
+
+/// Reads from a terminal. Nothing read means that Ctrl-D was pressed: a terminal
+/// that has hung up, which reads the same, is an error.
+fn read_terminal(mut input: &File, out: &mut [u8]) -> io::Result<usize> {
+    let n = input.read(out)?;
+    if n == 0 {
+        // Fails on the very file that a hang-up has made read as ended.
+        tcgetattr(input).map_err(|_| Errno::IO)?;
+    }
+    Ok(n)
+}
+
 impl Read for &PromptMode<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         loop {
@@ -247,11 +317,13 @@ impl Read for &PromptMode<'_> {
                 Ok(0) | Err(Errno::INTR) => {}
                 Ok(_) => {
                     self.hold()?;
-                    let mut input = self.input;
-                    match input.read(out) {
+                    match read_terminal(self.input, out) {
                         // Another program on the terminal was faster. A read
                         // that waited here would stop the checks.
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                        // With other settings, nothing read can also mean that
+                        // nothing was typed.
+                        Ok(0) if !self.in_effect()? => {}
                         done => return done,
                     }
                 }
@@ -313,37 +385,60 @@ impl<R: Read> BufRead for WipedReader<R> {
     }
 }
 
-/// Reads up to and including the next newline, which is left out. A line that
-/// does not end in one is never returned.
+/// Reads a line, as [`read_raw_line`], and refuses one that is too long.
 fn read_line(input: &mut impl BufRead) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    whole(read_raw_line(input)?)
+}
+
+fn whole(line: RawLine) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    if line.ended {
+        Err(CliError::Cancelled)
+    } else if line.too_long {
+        Err(line_too_long())
+    } else {
+        Ok(line.bytes)
+    }
+}
+
+fn line_too_long() -> CliError {
+    CliError::Usage(format!(
+        "the line is too long: at most {MAX_LINE} bytes can be typed or pasted"
+    ))
+}
+
+/// A line as it was typed.
+#[derive(PartialEq, Eq)]
+struct RawLine {
+    /// Without the newline. Only the start if it is `too_long`.
+    bytes: Zeroizing<Vec<u8>>,
+    too_long: bool,
+    /// Ctrl-D came instead of a newline: at once, or a second time after what
+    /// is in `bytes`.
+    ended: bool,
+}
+
+/// Reads up to and including the next newline, or up to a Ctrl-D that counts.
+fn read_raw_line(input: &mut impl BufRead) -> Result<RawLine, CliError> {
     // Room for the longest line, so it never grows.
     let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE));
     let mut too_long = false;
-    loop {
+    let ended = loop {
         let bytes = match input.fill_buf() {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            // The terminal has hung up.
-            Err(error) if Errno::from_io_error(&error) == Some(Errno::IO) => {
-                return Err(CliError::Cancelled);
-            }
             Err(error) => return Err(io_error(&error)),
         };
         if bytes.is_empty() {
-            // Ctrl-D, or a hang-up during the read itself.
-            return Err(CliError::Cancelled);
+            break true;
         }
         let special = |byte: &u8| matches!(*byte, b'\n' | CTRL_C | CTRL_BACKSLASH);
         let found = bytes.iter().position(special);
         let part = &bytes[..found.unwrap_or(bytes.len())];
-        if part.len() > MAX_LINE - line.len() {
-            // Read on to the end, so that the rest is not taken for the next
-            // answer.
-            too_long = true;
-        }
-        if !too_long {
-            line.extend_from_slice(part);
-        }
+        let room = MAX_LINE - line.len();
+        // Read on to the end, so that the rest is not taken for the next
+        // answer.
+        too_long |= part.len() > room;
+        line.extend_from_slice(&part[..part.len().min(room)]);
         let cancelled = found.is_some_and(|at| bytes[at] != b'\n');
         let used = found.map_or(bytes.len(), |at| at + 1);
         input.consume(used);
@@ -351,15 +446,14 @@ fn read_line(input: &mut impl BufRead) -> Result<Zeroizing<Vec<u8>>, CliError> {
             return Err(CliError::Cancelled);
         }
         if found.is_some() {
-            break;
+            break false;
         }
-    }
-    if too_long {
-        return Err(CliError::Usage(format!(
-            "the line is too long: at most {MAX_LINE} bytes can be typed or pasted"
-        )));
-    }
-    Ok(line)
+    };
+    Ok(RawLine {
+        bytes: line,
+        too_long,
+        ended,
+    })
 }
 
 /// The line as text without control characters, apart from those `allowed`.
@@ -372,9 +466,7 @@ fn as_text<'a>(line: &'a [u8], allowed: &[char]) -> Result<&'a str, CliError> {
         .any(|c| c.is_control() && !allowed.contains(&c))
     {
         return Err(CliError::Usage(
-            "the input holds a control character, for example from an arrow key: \
-             try again"
-                .to_owned(),
+            "the input holds a control character, for example from an arrow key".to_owned(),
         ));
     }
     Ok(text)
@@ -447,54 +539,207 @@ fn fold(password: &str) -> Zeroizing<String> {
     folded
 }
 
-fn ask_line(
+/// Asks for a line that the terminal echoes. `None` if Ctrl-D ended it.
+fn ask_choice(
     input: &mut impl BufRead,
     output: &mut impl Write,
     label: &str,
-) -> Result<String, CliError> {
+) -> Result<Option<Zeroizing<String>>, CliError> {
     show(output, label)?;
     let line = read_shown_line(input, output)?;
-    Ok(as_text(&line, &[])?.to_owned())
+    if line.ended {
+        return Ok(None);
+    }
+    let line = whole(line)?;
+    Ok(Some(Zeroizing::new(as_text(&line, &[])?.to_owned())))
 }
 
-/// Reads a line that the terminal echoes, with its newline unless cancelled.
-fn read_shown_line(
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-) -> Result<Zeroizing<Vec<u8>>, CliError> {
-    let line = read_line(input);
-    if line == Err(CliError::Cancelled) {
+/// Reads a line that the terminal echoes, and ends its row on the screen if
+/// nobody pressed Enter.
+fn read_shown_line(input: &mut impl BufRead, output: &mut impl Write) -> Result<RawLine, CliError> {
+    let line = read_raw_line(input);
+    match &line {
         // Best effort: the terminal may be gone.
-        let _ = show(output, "\n");
+        Err(CliError::Cancelled) => drop(show(output, "\n")),
+        Ok(line) if line.ended => show(output, "\n")?,
+        _ => {}
     }
     line
 }
 
 fn ask_notes(
-    input: &mut impl BufRead,
+    input: &mut impl Typed,
     output: &mut impl Write,
     label: &str,
 ) -> Result<Zeroizing<String>, CliError> {
+    let hint = join(&[
+        &"\n(This is shown on the screen as you type. ",
+        &HOW_TO_END,
+        &")\n",
+    ]);
     show(output, label)?;
-    show(
-        output,
-        "\n(This is shown on the screen as you type. End with a line holding only a dot: .)\n",
-    )?;
-    let mut notes = Zeroizing::new(String::new());
-    let mut first = true;
+    show(output, hint.text())?;
+    let mut notes = Notes::default();
     loop {
-        let line = read_shown_line(input, output)?;
-        let line = as_text(&line, &['\t'])?;
-        if line == "." {
-            return Ok(notes);
+        let line = read_raw_line(input);
+        if line
+            .as_ref()
+            .is_ok_and(|line| line.ended && !line.bytes.is_empty())
+            || matches!(line, Err(CliError::Cancelled))
+        {
+            // Nobody pressed Enter. Best effort: the terminal may be gone.
+            let _ = show(output, "\n");
         }
-        if !first {
-            push_wiped(&mut notes, "\n");
+        let line = line?;
+        if !line.ended || !line.bytes.is_empty() {
+            notes.add(&line)?;
         }
-        first = false;
-        push_wiped(&mut notes, line);
-        if notes.len() > MAX_ITEM_PLAINTEXT {
-            return Err(CliError::Usage("the text is too long".to_owned()));
+        if line.ended {
+            if notes.left_out.is_empty() || keep_without(input, output, &notes.left_out)? {
+                return Ok(notes.text);
+            }
+            // Those typed again since an earlier no still count.
+            notes.to_retype.get_or_insert(notes.left_out.len());
+        }
+    }
+}
+
+/// Text of several lines while it is typed.
+#[derive(Default)]
+struct Notes {
+    text: Zeroizing<String>,
+    /// How many lines were typed, and how many of them are in `text`.
+    typed: usize,
+    kept: usize,
+    /// Those that are not.
+    left_out: Vec<LeftOut>,
+    /// Once the user has said that they are wanted, how many of them are still
+    /// to be typed again.
+    to_retype: Option<usize>,
+}
+
+/// A line that could not be accepted.
+struct LeftOut {
+    number: usize,
+    /// Which it was, and why, as shown to the user.
+    message: Safe,
+}
+
+impl Notes {
+    /// Adds a line, or leaves it out.
+    fn add(&mut self, line: &RawLine) -> Result<(), CliError> {
+        self.typed += 1;
+        let text = if line.too_long {
+            Err(line_too_long())
+        } else {
+            as_text(&line.bytes, &['\t'])
+        };
+        let reason = match text {
+            Ok(text) if self.text.len() + 1 + text.len() <= MAX_ITEM_PLAINTEXT => {
+                if self.kept > 0 {
+                    push_wiped(&mut self.text, "\n");
+                }
+                self.kept += 1;
+                push_wiped(&mut self.text, text);
+                if let Some(missing) = &mut self.to_retype
+                    && !text.trim().is_empty()
+                {
+                    *missing -= 1;
+                    if *missing == 0 {
+                        self.left_out.clear();
+                        self.to_retype = None;
+                    }
+                }
+                return Ok(());
+            }
+            Ok(_) => "the notes would be too long".to_owned(),
+            Err(CliError::Usage(reason)) => reason,
+            Err(error) => return Err(error),
+        };
+        // Whatever is typed from now on, the user does not know yet.
+        self.to_retype = None;
+        self.left_out.push(LeftOut {
+            number: self.typed,
+            message: join(&[
+                &"Line ",
+                &safe(&self.typed.to_string()),
+                &", ",
+                &short_quoted(&start_of(&line.bytes)),
+                &", was left out: ",
+                &safe(&reason),
+                &".\n",
+            ]),
+        });
+        Ok(())
+    }
+}
+
+/// The start of a line that may not be valid UTF-8, to name it.
+fn start_of(line: &[u8]) -> Zeroizing<String> {
+    const INVALID: char = char::REPLACEMENT_CHARACTER;
+    let line = &line[..line.len().min(START)];
+    // Each byte becomes at most one such character, so this never grows.
+    let mut text = Zeroizing::new(String::with_capacity(line.len() * INVALID.len_utf8()));
+    for chunk in line.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push(INVALID);
+        }
+    }
+    text
+}
+
+/// Names the lines that were left out, and asks whether the notes are wanted
+/// without them.
+fn keep_without(
+    input: &mut impl Typed,
+    output: &mut impl Write,
+    left_out: &[LeftOut],
+) -> Result<bool, CliError> {
+    let mut listed: Vec<String> = left_out
+        .iter()
+        .take(LISTED_LINES)
+        .map(|line| line.number.to_string())
+        .collect();
+    if left_out.len() > LISTED_LINES {
+        listed.push(format!("{} more", left_out.len() - LISTED_LINES));
+    }
+    let last = listed.pop().unwrap_or_default();
+    let listed = match listed.as_slice() {
+        [] => last,
+        before => format!("{} and {last}", before.join(", ")),
+    };
+    let (lines, them) = match left_out.len() {
+        1 => ("line was", "it"),
+        _ => ("lines were", "them"),
+    };
+    let question = format!(
+        "{} {lines} left out ({listed}). Keep the notes without {them}? [y/N] ",
+        left_out.len()
+    );
+    for line in left_out {
+        show(output, line.message.text())?;
+    }
+    loop {
+        // A second Ctrl-D among it.
+        input.drop_typed()?;
+        let answer = match ask_choice(input, output, &question) {
+            Ok(answer) => answer.map(|answer| answer.trim().to_lowercase()),
+            Err(CliError::Usage(_)) => None,
+            Err(error) => return Err(error),
+        };
+        match answer.as_deref() {
+            Some("y" | "yes") => return Ok(true),
+            Some("" | "n" | "no") => {
+                let go_on = join(&[
+                    &"Go on typing. A line that you type again goes at the end. ",
+                    &HOW_TO_END,
+                    &"\n",
+                ]);
+                show(output, go_on.text())?;
+                return Ok(false);
+            }
+            _ => show(output, join(&[&ANSWER_YES_OR_NO, &"\n"]).text())?,
         }
     }
 }
@@ -510,8 +755,12 @@ fn push_wiped(text: &mut Zeroizing<String>, more: &str) {
     text.push_str(more);
 }
 
-/// Only the kind: it never holds what was typed.
+/// Only the kind: it never holds what was typed. [`CliError::Cancelled`] if the
+/// terminal has hung up, whatever was tried on it.
 fn io_error(error: &io::Error) -> CliError {
+    if Errno::from_io_error(error) == Some(Errno::IO) {
+        return CliError::Cancelled;
+    }
     CliError::Io(error.kind().to_string())
 }
 
@@ -524,6 +773,53 @@ mod tests {
 
     use super::*;
     use crate::test_child::{self, OnTty};
+
+    /// Passes on `typed` as a terminal does: line by line, where Ctrl-D ends
+    /// what there is of a line, and reads as the end at the start of one. After
+    /// everything, the terminal is gone.
+    struct Keys<'a> {
+        typed: &'a [u8],
+        line: &'a [u8],
+    }
+
+    impl<'a> Keys<'a> {
+        fn new(typed: &'a (impl AsRef<[u8]> + ?Sized)) -> Self {
+            Self {
+                typed: typed.as_ref(),
+                line: b"",
+            }
+        }
+    }
+
+    impl Read for Keys<'_> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            unreachable!("only the buffer is used")
+        }
+    }
+
+    impl BufRead for Keys<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.line.is_empty() {
+                let special = |b: &u8| matches!(*b, b'\n' | CTRL_C | CTRL_D | CTRL_BACKSLASH);
+                let at = self.typed.iter().position(special).ok_or(Errno::IO)?;
+                let kept = at + usize::from(self.typed[at] != CTRL_D);
+                self.line = &self.typed[..kept];
+                self.typed = &self.typed[at + 1..];
+            }
+            Ok(self.line)
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.line = &self.line[amount..];
+        }
+    }
+
+    impl Typed for Keys<'_> {
+        fn drop_typed(&mut self) -> Result<(), CliError> {
+            // Nothing comes too early here.
+            Ok(())
+        }
+    }
 
     const GOOD: &str = "correct horse battery";
 
@@ -666,27 +962,117 @@ mod tests {
     }
 
     #[test]
-    fn notes_end_with_a_dot() {
+    fn notes_end_with_ctrl_d() {
         let ask = |typed: &str| {
             let mut shown = Vec::new();
-            let notes = ask_notes(&mut Cursor::new(typed), &mut shown, "Notes:");
+            let notes = ask_notes(&mut Keys::new(typed), &mut shown, "Notes:");
             (notes, String::from_utf8(shown).unwrap())
         };
-        let (notes, shown) = ask("one\n\n\ttwo .\n..\n.\nafter\n");
-        assert_eq!(*notes.unwrap(), "one\n\n\ttwo .\n..");
+        let (notes, shown) = ask("one\n\n\ttwo .\n.\n\n\x04after\n\x04");
+        assert_eq!(*notes.unwrap(), "one\n\n\ttwo .\n.\n");
         // It says that it echoes, and how to stop.
         assert!(shown.contains("Notes:"), "{shown}");
         assert!(shown.contains("shown"), "{shown}");
-        assert!(shown.contains('.'), "{shown}");
-        assert_eq!(*ask(".\n").0.unwrap(), "");
+        assert!(shown.contains("End with Ctrl-D"), "{shown}");
+        assert_eq!(*ask("\x04").0.unwrap(), "");
+        // A last line without a line end needs a second one, and is kept.
+        assert_eq!(*ask("one\ntwo\x04\x04").0.unwrap(), "one\ntwo");
+        assert_eq!(*ask("one\ntw\x04o\n\x04").0.unwrap(), "one\ntwo");
+        assert_eq!(ask("one\ntwo\x04\x03").0, Err(CliError::Cancelled));
+        // The end of the terminal is not the end of the notes.
         assert_eq!(ask("one\n").0, Err(CliError::Cancelled));
+        assert_eq!(ask("one\ntwo\x04").0, Err(CliError::Cancelled));
         assert_eq!(ask("one\n\x03").0, Err(CliError::Cancelled));
-        // Nothing is cut short silently.
-        usage(ask(&format!("{}\n.\n", "x".repeat(MAX_LINE + 1))).0);
+        // Only a bad line is left out, whichever it is, and never silently.
+        for bad in ["\x1b[A", &"x".repeat(MAX_LINE + 1), "two\r"] {
+            let (notes, shown) = ask(&format!("{bad}\none\n{bad}\n\ntwo\n{bad}\n\x04y\n"));
+            assert_eq!(*notes.unwrap(), "one\n\ntwo");
+            assert_eq!(shown.matches("was left out: ").count(), 3, "{shown}");
+            let question =
+                "3 lines were left out (1, 3 and 6). Keep the notes without them? [y/N] ";
+            assert!(shown.contains(question), "{shown}");
+        }
         let line = format!("{}\n", "x".repeat(1023));
         let most = line.repeat(MAX_ITEM_PLAINTEXT / 1024);
-        assert_eq!(ask(&format!("{most}.\n")).0.unwrap().len(), most.len() - 1);
-        usage(ask(&format!("{most}{line}.\n")).0);
+        assert_eq!(ask(&format!("{most}\x04")).0.unwrap().len(), most.len() - 1);
+        let (notes, shown) = ask(&format!("{most}{line}\x04y\n"));
+        assert_eq!(notes.unwrap().len(), most.len() - 1);
+        assert!(shown.contains("would be too long"), "{shown}");
+    }
+
+    #[test]
+    fn lines_left_out_of_notes_are_asked_about() {
+        const ASKED: &str = "[y/N] ";
+        let ask = |typed: &str| {
+            let mut shown = Vec::new();
+            let notes = ask_notes(&mut Keys::new(typed), &mut shown, "Notes:");
+            (
+                notes.map(|notes| notes.to_string()),
+                String::from_utf8(shown).unwrap(),
+            )
+        };
+        // Named as typed, escaped and short.
+        let long = "\u{e4}".repeat(MAX_LINE);
+        let (_, shown) = ask(&format!("a\n\nit's\x1b[A 2\n{long}\n\x04y\n"));
+        let start = r"Line 3, “it's\u{1b}[A 2”, was left out: the input holds a control";
+        assert!(shown.contains(start), "{shown}");
+        let start = format!("Line 4, “{}\u{2026}” [shortened], was", "\u{e4}".repeat(40));
+        assert!(shown.contains(&start), "{shown}");
+        assert!(!shown.contains("goes at the end"), "{shown}");
+
+        // No: go on, and be asked again until enough was typed again.
+        let (notes, shown) = ask("a\nb\r\nc\r\n\x04\nb\n\n\x04no\nc\nd\n\x04");
+        assert_eq!(notes.unwrap(), "a\nb\n\nc\nd");
+        assert_eq!(shown.matches(ASKED).count(), 2, "{shown}");
+        // A line left out after the question is asked about in any case.
+        let (notes, shown) = ask("a\r\n\x04n\nb\r\nc\nd\ne\n\x04what\ny\n");
+        assert_eq!(notes.unwrap(), "c\nd\ne");
+        assert_eq!(shown.matches(ASKED).count(), 3, "{shown}");
+        assert!(shown.contains("1 line was left out (1). Keep the notes without it?"));
+        assert!(
+            shown.contains("2 lines were left out (1 and 2)."),
+            "{shown}"
+        );
+        // Numbers go on counting past a question, and are not listed forever.
+        let (_, shown) = ask(&format!("{}\x04y\n", "x\r\n".repeat(13)));
+        assert!(
+            shown.contains("(1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 3 more)"),
+            "{shown}"
+        );
+        // The last line is asked about even without a line end.
+        let (notes, shown) = ask("a\nb\r\x04\x04y\n");
+        assert_eq!(notes.unwrap(), "a");
+        assert!(shown.contains("Line 2, “b\\u{d}”, was left out"), "{shown}");
+        // Bytes that are no text are named as far as possible.
+        let mut shown = Vec::new();
+        let typed = [&b"ok\xff\xfe \xe2\x82\n\x04y\n"[..]].concat();
+        ask_notes(&mut Keys::new(&typed), &mut shown, "").unwrap();
+        let shown = String::from_utf8(shown).unwrap();
+        let named = "Line 1, “ok\u{fffd}\u{fffd} \u{fffd}”, was left out: the input is not valid";
+        assert!(shown.contains(named), "{shown}");
+        // Not while the last line may be unfinished: the reply would join it.
+        let (notes, shown) = ask("b\r\ntwo\x04\x04n\nb\n\x04");
+        assert_eq!(notes.unwrap(), "two\nb");
+        let order = ["Line 1, ", ASKED, "goes at the end"].map(|part| shown.find(part).unwrap());
+        assert!(order.is_sorted(), "{shown}");
+        // Another Ctrl-D is no answer, not even after a letter.
+        let (notes, shown) = ask("a\nb\r\n\x04\x04y\x04\x04y\n");
+        assert_eq!(notes.unwrap(), "a");
+        assert_eq!(shown.matches(ANSWER_YES_OR_NO).count(), 2, "{shown}");
+        assert_eq!(shown.matches("Line 2, ").count(), 1, "{shown}");
+        // Stopping at the question gives nothing, and so does a hang-up.
+        assert_eq!(ask("a\nb\r\n\x04").0, Err(CliError::Cancelled));
+        assert_eq!(ask("a\nb\r\n\x04y").0, Err(CliError::Cancelled));
+        assert_eq!(ask("a\nb\r\n\x04\x03").0, Err(CliError::Cancelled));
+    }
+
+    /// A buffer that grew would have left a copy of a secret behind.
+    #[test]
+    fn start_of_a_line_never_grows() {
+        for line in [&[0xff; 300][..], b"abc", &[b'x'; 300], &[0xe2; 199]] {
+            let text = start_of(line);
+            assert_eq!(text.capacity(), 3 * line.len().min(START));
+        }
     }
 
     #[test]
@@ -694,13 +1080,20 @@ mod tests {
         let typed = "a\nb\n".repeat(5000);
         let mut input = WipedReader::new(typed.as_bytes());
         for _ in 0..5000 {
-            assert_eq!(ask_line(&mut input, &mut Vec::new(), "").unwrap(), "a");
-            assert_eq!(ask_line(&mut input, &mut Vec::new(), "").unwrap(), "b");
+            assert_eq!(
+                *ask_choice(&mut input, &mut Vec::new(), "")
+                    .unwrap()
+                    .unwrap(),
+                "a"
+            );
+            assert_eq!(
+                *ask_choice(&mut input, &mut Vec::new(), "")
+                    .unwrap()
+                    .unwrap(),
+                "b"
+            );
         }
-        assert_eq!(
-            ask_line(&mut input, &mut Vec::new(), ""),
-            Err(CliError::Cancelled)
-        );
+        assert_eq!(ask_choice(&mut input, &mut Vec::new(), ""), Ok(None));
     }
 
     // On a real terminal.
@@ -710,14 +1103,13 @@ mod tests {
         let name = "prompt::tests::secret_prompt_hides_the_answer_and_restores_echo";
         if test_child::is_child() {
             let _tty = test_child::attach_tty();
-            let secret = prompt_secret("Password: ").unwrap();
+            let secret = prompt_secret(&"Password: ").unwrap();
             assert_eq!(secret.expose_secret(), "hunter2 \u{e4}");
-            assert_eq!(prompt_line("Name: ").unwrap(), "visible");
-            print_to_tty("for the terminal\n").unwrap();
+            assert_eq!(*prompt_line(&"Name: ").unwrap(), "visible");
+            print_to_tty(&"for the terminal\n").unwrap();
             return;
         }
         let mut tty = OnTty::start(name);
-        assert!(tty.echoes());
         tty.wait_for("Password: ", 1);
         assert!(!tty.echoes());
         // The terminal still edits the line: \x7f deletes the x.
@@ -736,7 +1128,7 @@ mod tests {
         let name = "prompt::tests::new_password_is_never_shown";
         if test_child::is_child() {
             let _tty = test_child::attach_tty();
-            let secret = prompt_new_password("New password: ").unwrap();
+            let secret = prompt_new_password(&"New password: ").unwrap();
             assert_eq!(secret.expose_secret(), GOOD);
             return;
         }
@@ -760,12 +1152,12 @@ mod tests {
             let before = modes();
             assert!(before.contains(LocalModes::ECHO | LocalModes::ISIG));
             for _ in 0..3 {
-                assert_eq!(prompt_secret("Secret: ").err(), Some(CliError::Cancelled));
+                assert_eq!(prompt_secret(&"Secret: ").err(), Some(CliError::Cancelled));
                 assert_eq!(modes(), before);
             }
-            usage(prompt_secret("Secret: "));
+            usage(prompt_secret(&"Secret: "));
             assert_eq!(modes(), before);
-            assert_eq!(prompt_notes("Notes:"), Err(CliError::Cancelled));
+            assert_eq!(prompt_notes(&"Notes:"), Err(CliError::Cancelled));
             return;
         }
         let mut tty = OnTty::start(name);
@@ -794,10 +1186,10 @@ mod tests {
         let name = "prompt::tests::overlong_terminal_line_is_refused";
         if test_child::is_child() {
             let _tty = test_child::attach_tty();
-            let longest = prompt_secret("Secret: ").unwrap();
+            let longest = prompt_secret(&"Secret: ").unwrap();
             assert_eq!(longest.expose_secret().len(), MAX_LINE);
-            usage(prompt_secret("Secret: "));
-            usage(prompt_secret("Secret: "));
+            usage(prompt_secret(&"Secret: "));
+            usage(prompt_secret(&"Secret: "));
             return;
         }
         let mut tty = OnTty::start(name);
@@ -819,13 +1211,28 @@ mod tests {
         let text = || (0..400).map(|n| format!("{n} {}\n", "x".repeat(700)));
         if test_child::is_child() {
             let _tty = test_child::attach_tty();
-            let notes = prompt_notes("Notes:").unwrap();
+            let notes = prompt_notes(&"Notes:").unwrap();
             assert!(notes.lines().eq(text().map(|l| l.trim_end().to_owned())));
             return;
         }
         let mut tty = OnTty::start(name);
-        tty.wait_for("only a dot", 1);
-        tty.type_in((text().collect::<String>() + ".\n").as_bytes());
+        tty.wait_for("End with Ctrl-D", 1);
+        tty.type_in((text().collect::<String>() + "\x04").as_bytes());
+        tty.finish();
+    }
+
+    /// Ctrl-D ends notes even where the terminal was set to another key.
+    #[test]
+    fn notes_end_with_ctrl_d_whatever_the_settings() {
+        let name = "prompt::tests::notes_end_with_ctrl_d_whatever_the_settings";
+        if test_child::is_child() {
+            let _tty = test_child::attach_tty();
+            assert_eq!(*prompt_notes(&"Notes:").unwrap(), "one");
+            return;
+        }
+        let mut tty = OnTty::start_with(name, |t| t.special_codes[SpecialCodeIndex::VEOF] = 0);
+        tty.wait_for("End with Ctrl-D", 1);
+        tty.type_in(b"one\n\x04");
         tty.finish();
     }
 
@@ -836,12 +1243,12 @@ mod tests {
         let name = "prompt::tests::typing_ahead_is_discarded";
         if test_child::is_child() {
             let tty = test_child::attach_tty();
-            print_to_tty("ready\n").unwrap();
+            print_to_tty(&"ready\n").unwrap();
             // Until the early line is there.
             while rustix::io::ioctl_fionread(&tty).unwrap() == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            let secret = prompt_secret("Secret: ").unwrap();
+            let secret = prompt_secret(&"Secret: ").unwrap();
             assert_eq!(secret.expose_secret(), "real");
             assert_eq!(rustix::io::ioctl_fionread(&tty), Ok(0));
             return;
@@ -861,7 +1268,7 @@ mod tests {
         let name = "prompt::tests::letters_survive_odd_terminal_settings";
         if test_child::is_child() {
             let _tty = test_child::attach_tty();
-            let secret = prompt_secret("Secret: ").unwrap();
+            let secret = prompt_secret(&"Secret: ").unwrap();
             assert_eq!(secret.expose_secret(), "Q\u{e4}b");
             return;
         }
@@ -884,8 +1291,8 @@ mod tests {
         let name = "prompt::tests::ctrl_backslash_cancels_whatever_the_settings";
         if test_child::is_child() {
             let _tty = test_child::attach_tty();
-            assert_eq!(prompt_secret("Secret: ").err(), Some(CliError::Cancelled));
-            print_to_tty("cancelled").unwrap();
+            assert_eq!(prompt_secret(&"Secret: ").err(), Some(CliError::Cancelled));
+            print_to_tty(&"cancelled").unwrap();
             return;
         }
         let mut tty = OnTty::start_with(name, |t| t.local_modes.remove(LocalModes::IEXTEN));
@@ -900,7 +1307,7 @@ mod tests {
         let name = "prompt::tests::echo_turned_on_during_a_prompt_goes_off_again";
         if test_child::is_child() {
             let _tty = test_child::attach_tty();
-            let secret = prompt_secret("Secret: ").unwrap();
+            let secret = prompt_secret(&"Secret: ").unwrap();
             // Nothing typed before is lost.
             assert_eq!(secret.expose_secret(), "hunter2");
             return;
@@ -931,9 +1338,9 @@ mod tests {
                 std::thread::scope(|scope| {
                     for _ in 0..2 {
                         scope.spawn(|| {
-                            let secret = prompt_secret("Secret: ").unwrap();
+                            let secret = prompt_secret(&"Secret: ").unwrap();
                             assert_eq!(secret.expose_secret(), "hunter2");
-                            print_to_tty("got it\n").unwrap();
+                            print_to_tty(&"got it\n").unwrap();
                         });
                     }
                 });
@@ -980,8 +1387,32 @@ mod tests {
         let mut input = WipedReader::new(Gone);
         let secret = ask_secret(&mut input, &mut Label(false), "Secret: ");
         assert_eq!(secret.err(), Some(CliError::Cancelled));
-        let line = ask_line(&mut input, &mut Label(false), "Name: ");
+        let line = ask_choice(&mut input, &mut Label(false), "Name: ");
         assert_eq!(line, Err(CliError::Cancelled));
+    }
+
+    /// A terminal that has hung up reads as ended, exactly like Ctrl-D.
+    #[test]
+    fn hang_up_is_no_ctrl_d() {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let path = ptsname(&master, Vec::new()).unwrap().into_string().unwrap();
+        let flags = OFlags::NONBLOCK | OFlags::NOCTTY;
+        let mut slave = open_terminal_with(Path::new(&path), flags).unwrap();
+        let mut out = [0; 8];
+
+        let mut master = File::from(master);
+        master.write_all(b"\x04").unwrap();
+        let mut ready = [PollFd::new(&slave, PollFlags::IN)];
+        poll(&mut ready, None).unwrap();
+        assert_eq!(read_terminal(&slave, &mut out).unwrap(), 0);
+
+        drop(master);
+        assert_eq!(slave.read(&mut out).unwrap(), 0);
+        let error = read_terminal(&slave, &mut out).unwrap_err();
+        assert_eq!(Errno::from_io_error(&error), Some(Errno::IO));
     }
 
     #[test]
@@ -1021,11 +1452,11 @@ mod tests {
         if test_child::is_child() {
             test_child::leave_tty();
             let no_tty = Some(CliError::NoTty);
-            assert_eq!(prompt_secret("x").err(), no_tty);
-            assert_eq!(prompt_new_password("x").err(), no_tty);
-            assert_eq!(prompt_line("x").err(), no_tty);
-            assert_eq!(prompt_notes("x").err(), no_tty);
-            assert_eq!(print_to_tty("x").err(), no_tty);
+            assert_eq!(prompt_secret(&"x").err(), no_tty);
+            assert_eq!(prompt_new_password(&"x").err(), no_tty);
+            assert_eq!(prompt_line(&"x").err(), no_tty);
+            assert_eq!(prompt_notes(&"x").err(), no_tty);
+            assert_eq!(print_to_tty(&"x").err(), no_tty);
             return;
         }
         test_child::run(name);

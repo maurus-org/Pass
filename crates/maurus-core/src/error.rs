@@ -4,6 +4,8 @@ use std::fmt;
 
 use maurus_crypto::CryptoError;
 
+use crate::ItemSummary;
+
 /// Failure of a `maurus-core` operation.
 ///
 /// No variant may carry secret data. `Debug` leaves out the contents of
@@ -18,13 +20,18 @@ pub enum CoreError {
     Integrity(&'static str),
     /// Nothing matched.
     NotFound,
-    /// More than one item matched: their titles and id prefixes.
-    Ambiguous(Vec<String>),
+    /// More than one item matched: these.
+    Ambiguous(Vec<ItemSummary>),
+    /// The item or vault was changed since the caller read it. Nothing was
+    /// written.
+    Changed,
     /// The store is in use by someone else.
     Busy,
     /// Reading or writing failed. Only the text of an [`std::io::ErrorKind`]
     /// or a path may go in here, never text derived from a secret.
     Io(String),
+    /// The database was made by another version of this program.
+    UnsupportedVersion,
     /// The caller passed a value that is not accepted.
     InvalidInput(&'static str),
     /// The memory for the key derivation could not be allocated. Says nothing
@@ -44,8 +51,10 @@ impl fmt::Debug for CoreError {
             Self::Integrity(what) => f.debug_tuple("Integrity").field(what).finish(),
             Self::NotFound => f.write_str("NotFound"),
             Self::Ambiguous(matches) => write!(f, "Ambiguous({} matches)", matches.len()),
+            Self::Changed => f.write_str("Changed"),
             Self::Busy => f.write_str("Busy"),
             Self::Io(_) => f.write_str("Io(..)"),
+            Self::UnsupportedVersion => f.write_str("UnsupportedVersion"),
             Self::InvalidInput(what) => f.debug_tuple("InvalidInput").field(what).finish(),
             Self::OutOfMemory => f.write_str("OutOfMemory"),
             Self::IncompleteInit(_) => f.write_str("IncompleteInit(..)"),
@@ -62,8 +71,12 @@ impl fmt::Display for CoreError {
             Self::NotFound => f.write_str("not found"),
             // The matches are left to the caller to present.
             Self::Ambiguous(_) => f.write_str("more than one item matches"),
+            Self::Changed => f.write_str("it was changed meanwhile"),
             Self::Busy => f.write_str("the store is busy"),
             Self::Io(cause) => write!(f, "input/output error: {cause}"),
+            Self::UnsupportedVersion => {
+                f.write_str("this vault was made by another version of mpass; update mpass")
+            }
             Self::InvalidInput(what) => f.write_str(what),
             Self::OutOfMemory => f.write_str("not enough memory"),
             Self::IncompleteInit(advice) => f.write_str(advice),
@@ -93,6 +106,17 @@ mod tests {
     use maurus_crypto::CryptoError;
 
     use super::*;
+    use crate::Id;
+
+    fn summary(title: &str) -> ItemSummary {
+        ItemSummary {
+            id: Id([1; 16]),
+            vault: Id([2; 16]),
+            title: title.to_owned(),
+            username: None,
+            urls: Vec::new(),
+        }
+    }
 
     #[test]
     fn crypto_errors_map_to_crypto() {
@@ -115,7 +139,7 @@ mod tests {
 
     #[test]
     fn debug_omits_matches_and_io_detail() {
-        let ambiguous = CoreError::Ambiguous(vec!["bank 0011".into(), "bank 2233".into()]);
+        let ambiguous = CoreError::Ambiguous(vec![summary("bank 1"), summary("bank 2")]);
         assert_eq!(format!("{ambiguous:?}"), "Ambiguous(2 matches)");
         let io = CoreError::Io("/home/alice/vault".into());
         assert_eq!(format!("{io:?}"), "Io(..)");
@@ -129,7 +153,7 @@ mod tests {
 
     #[test]
     fn ambiguous_display_does_not_list_matches() {
-        let error = CoreError::Ambiguous(vec!["bank 0011".into()]);
+        let error = CoreError::Ambiguous(vec![summary("bank")]);
         assert!(!error.to_string().contains("bank"));
     }
 }

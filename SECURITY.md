@@ -99,6 +99,20 @@ does not provide these protections yet.
     NFC-normalising the master password or checking a new one.
   - What is typed at a prompt also passes through the kernel's terminal buffers,
     which a program cannot wipe.
+- A revealed secret, a generated password or the Secret Key is written from a
+  wiped buffer, past the output buffer of the standard library. Once shown, it
+  also stays in the kernel's terminal buffers, on the screen, in the terminal's
+  scrollback or log, and in any file or pipe that standard output was redirected
+  to (the Secret Key goes only to the terminal).
+- Other users can see the arguments of a running command. No argument takes a
+  secret, but item titles, vault names and search words given as arguments are
+  visible. An id prefix in place of a title reveals nothing.
+- Everything shown from a vault has control, text-direction and invisible
+  characters escaped. Letters that merely look alike are not marked.
+- Control characters inside pasted text act as if they had been typed: Ctrl-D ends
+  notes, Ctrl-C cancels, and the rest of the paste can then go to whatever reads
+  the terminal next, such as the shell. Many terminals filter them; `mpass`
+  cannot tell them from keys.
 - A signal sent by another program (`kill`) during a password prompt ends `mpass`
   at once and can leave the terminal's echo off; `stty sane` turns it on again.
   Ctrl-C is handled and restores it.

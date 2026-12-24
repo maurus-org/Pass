@@ -197,7 +197,8 @@ impl Store {
     ///
     /// # Errors
     /// [`CoreError::NotFound`] if there is no file, [`CoreError::Integrity`]
-    /// if it is corrupt, not a Maurus Pass database or of another schema
+    /// if it is corrupt or not a Maurus Pass database;
+    /// [`CoreError::UnsupportedVersion`] if it is one of another schema
     /// version; [`CoreError::Io`] if it is not a private regular file with one
     /// name, a rollback journal lies next to it, or it cannot be read;
     /// [`CoreError::Busy`].
@@ -230,7 +231,22 @@ impl Store {
         let application_id: i64 = conn
             .pragma_query_value(None, "application_id", |row| row.get(0))
             .map_err(db_error)?;
-        if application_id != APPLICATION_ID || schema(&conn)? != expected_schema()? {
+        if application_id != APPLICATION_ID {
+            return Err(NOT_A_VAULT);
+        }
+        let (found, expected) = (schema(&conn)?, expected_schema()?);
+        if found != expected {
+            // Another version may well have other tables. Only a `meta` that is
+            // exactly ours, and so a plain table, is asked for the version.
+            let meta = |rows: &[SchemaRow]| -> Vec<SchemaRow> {
+                let about_meta = |row: &&SchemaRow| row.1 == "meta" || row.2 == "meta";
+                rows.iter().filter(about_meta).cloned().collect()
+            };
+            if meta(&found) == meta(&expected)
+                && schema_version(&conn).is_ok_and(|version| version != SCHEMA_VERSION)
+            {
+                return Err(CoreError::UnsupportedVersion);
+            }
             return Err(NOT_A_VAULT);
         }
         // Finds truncation and damaged pages now, not halfway through a write.
@@ -240,18 +256,8 @@ impl Store {
         if check != "ok" {
             return Err(NOT_A_VAULT);
         }
-        let version: Vec<u8> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => NOT_A_VAULT,
-                error => db_error(error),
-            })?;
-        if version != SCHEMA_VERSION {
-            return Err(CoreError::Integrity("unsupported database schema version"));
+        if schema_version(&conn)? != SCHEMA_VERSION {
+            return Err(CoreError::UnsupportedVersion);
         }
         checkpoint_on_close(true)?;
         Store::finish(conn, path)
@@ -769,6 +775,19 @@ fn harden(conn: &Connection) -> Result<(), CoreError> {
 /// One row of `sqlite_schema`: type, name, table and SQL.
 type SchemaRow = (String, String, String, Option<String>);
 
+/// The stored schema version. Check that `meta` is our table first.
+fn schema_version(conn: &Connection) -> Result<Vec<u8>, CoreError> {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = 'schema_version'",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|error| match error {
+        rusqlite::Error::QueryReturnedNoRows => NOT_A_VAULT,
+        error => db_error(error),
+    })
+}
+
 /// The schema of the database. Reading it parses the `CREATE` statements but
 /// runs nothing in them.
 fn schema(conn: &Connection) -> Result<Vec<SchemaRow>, CoreError> {
@@ -1122,22 +1141,28 @@ mod tests {
 
     #[test]
     fn open_rejects_unknown_schema_version() {
-        let (_tmp, path) = temp_db();
-        let store = Store::create(&path).unwrap();
-        store
-            .conn
-            .execute(
-                "UPDATE meta SET value = x'00000002' WHERE key = 'schema_version'",
-                [],
-            )
-            .unwrap();
-        drop(store);
-        let before = fs::read(&path).unwrap();
-        assert!(matches!(
-            Store::open(&path),
-            Err(CoreError::Integrity("unsupported database schema version"))
-        ));
-        assert_eq!(fs::read(&path).unwrap(), before);
+        const NEWER: &str = "UPDATE meta SET value = x'00000002' WHERE key = 'schema_version';";
+        for (change, expected) in [
+            (NEWER.to_owned(), CoreError::UnsupportedVersion),
+            // Another version probably has other tables too.
+            (
+                format!("{NEWER} CREATE TABLE more (a INT) STRICT;"),
+                CoreError::UnsupportedVersion,
+            ),
+            // But something on `meta` itself means that it is not trusted.
+            (
+                format!("{NEWER} CREATE INDEX i ON meta (lower(key));"),
+                NOT_A_VAULT,
+            ),
+        ] {
+            let (_tmp, path) = temp_db();
+            let store = Store::create(&path).unwrap();
+            store.conn.execute_batch(&change).unwrap();
+            drop(store);
+            let before = fs::read(&path).unwrap();
+            assert_eq!(Store::open(&path).err(), Some(expected), "{change}");
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
     }
 
     #[test]

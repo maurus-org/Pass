@@ -1,0 +1,5 @@
+# Everything shown goes through `render`, which accepts only escaped text.
+disallowed-methods = [
+    { path = "std::io::stdout", reason = "use render::print or render::say" },
+    { path = "std::io::stderr", reason = "use render::warn" },
+]

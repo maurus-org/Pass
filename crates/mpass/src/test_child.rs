@@ -87,11 +87,21 @@ pub fn run_unprivileged(test: &str) {
     let exe = dir.path().join("test");
     fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
     fs::set_permissions(&exe, Permissions::from_mode(0o755)).unwrap();
-    let output = command(&exe, test)
-        .uid(OTHER_USER)
-        .gid(OTHER_USER)
-        .current_dir("/")
-        .output();
+    let start = Instant::now();
+    let output = loop {
+        let output = command(&exe, test)
+            .uid(OTHER_USER)
+            .gid(OTHER_USER)
+            .current_dir("/")
+            .output();
+        // A child that another test started during the copy still has the file
+        // open for writing, until it becomes its own program.
+        let busy = |error| Errno::from_io_error(error) == Some(Errno::TXTBSY);
+        if !output.as_ref().is_err_and(busy) || start.elapsed() > TIMEOUT {
+            break output;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
     match output {
         Ok(output) => check(test, &output),
         Err(error) if cannot_switch_user(&error) => {

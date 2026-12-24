@@ -42,7 +42,7 @@ impl VaultMeta {
             _ => return Err(MALFORMED),
         };
         let name = std::str::from_utf8(name).map_err(|_| MALFORMED)?;
-        check_name(name).map_err(|_| MALFORMED)?;
+        check_vault_name(name).map_err(|_| MALFORMED)?;
         Ok(VaultMeta {
             name: name.to_owned(),
             deleted,
@@ -59,18 +59,25 @@ fn is_bidi_control(c: char) -> bool {
     )
 }
 
-/// A vault name: 1 to 256 bytes, no control or bidirectional control
+/// Checks a vault name: 1 to 256 bytes, no control or bidirectional control
 /// characters, no surrounding whitespace.
-pub(super) fn check_name(name: &str) -> Result<(), CoreError> {
-    let valid = !name.is_empty()
-        && name.len() <= MAX_NAME_LEN
-        && name.trim() == name
-        && !name.chars().any(|c| c.is_control() || is_bidi_control(c));
-    if valid {
-        Ok(())
+///
+/// # Errors
+/// [`CoreError::InvalidInput`] with what is wrong.
+pub fn check_vault_name(name: &str) -> Result<(), CoreError> {
+    let wrong = if name.is_empty() {
+        "a vault name cannot be empty"
+    } else if name.len() > MAX_NAME_LEN {
+        "the vault name is too long: at most 256 bytes"
+    } else if name.trim() != name {
+        "a vault name cannot start or end with a space"
+    } else if name.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        "the vault name holds a character that is not allowed: a control or \
+         text-direction character"
     } else {
-        Err(CoreError::InvalidInput("invalid vault name"))
-    }
+        return Ok(());
+    };
+    Err(CoreError::InvalidInput(wrong))
 }
 
 /// Whether two vault names count as the same.
@@ -113,10 +120,10 @@ mod tests {
 
     #[test]
     fn names() {
-        assert!(check_name("Work").is_ok());
-        assert!(check_name(&"x".repeat(256)).is_ok());
+        assert!(check_vault_name("Work").is_ok());
+        assert!(check_vault_name(&"x".repeat(256)).is_ok());
         for bad in ["", " Work", "Work ", "a\nb", "a\u{7}b", &"x".repeat(257)] {
-            assert!(check_name(bad).is_err(), "{bad:?}");
+            assert!(check_vault_name(bad).is_err(), "{bad:?}");
         }
         assert!(same_name("Work", "wORK"));
     }
@@ -128,9 +135,9 @@ mod tests {
             .chain('\u{202A}'..='\u{202E}')
             .chain('\u{2066}'..='\u{2069}');
         for c in bidi {
-            assert!(check_name(&format!("a{c}b")).is_err(), "{c:?}");
+            assert!(check_vault_name(&format!("a{c}b")).is_err(), "{c:?}");
         }
         // Right-to-left letters themselves are fine.
-        assert!(check_name("\u{05E2}\u{05D1}\u{05D5}\u{05D3}\u{05D4}").is_ok());
+        assert!(check_vault_name("\u{05E2}\u{05D1}\u{05D5}\u{05D3}\u{05D4}").is_ok());
     }
 }

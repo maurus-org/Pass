@@ -60,13 +60,16 @@ hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 sha1 = { version = "0.11", default-features = false, features = ["zeroize"] }
 
 # CLI and system
-clap = { version = "4", features = ["derive"] }
+# Without the default `color`, whose escape sequences would go around the
+# program's own output functions.
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 rustix = { version = "1", features = ["fs", "mm", "process"] }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 
 # Tests
 # Only to build torsioned keys in tests; already in the tree through dalek.
 curve25519-dalek = "5"
+# Runs `mpass` on a pseudo-terminal.
 expectrl = "0.9"
 tempfile = "3"
 

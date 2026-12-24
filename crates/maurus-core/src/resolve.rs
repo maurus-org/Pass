@@ -5,8 +5,6 @@ use crate::{CoreError, ItemId, ItemSummary, Session};
 
 /// The shortest id prefix accepted, in hexadecimal digits.
 const MIN_ID_PREFIX: usize = 4;
-/// Id digits shown next to each title of an ambiguous match.
-const SHOWN_ID_PREFIX: usize = 8;
 
 impl Session {
     /// The live item that `query` names. Tried in order, the first step with
@@ -20,8 +18,8 @@ impl Session {
     /// no secret field is decrypted into the result.
     ///
     /// # Errors
-    /// [`CoreError::Ambiguous`] with `"title (id prefix)"` for each match if a
-    /// step matches more than one item; [`CoreError::NotFound`] if nothing
+    /// [`CoreError::Ambiguous`] with the matches if a step matches more than one
+    /// item; [`CoreError::NotFound`] if nothing
     /// matches; [`CoreError::InvalidInput`] for an empty query; errors of
     /// [`Session::list_items`].
     pub fn resolve_item(&mut self, query: &str) -> Result<ItemId, CoreError> {
@@ -52,12 +50,7 @@ fn resolve(items: &[ItemSummary], query: &str) -> Result<ItemId, CoreError> {
             [one] => return Ok(one.id),
             many => {
                 return Err(CoreError::Ambiguous(
-                    many.iter()
-                        .map(|item| {
-                            let id = item.id.to_string();
-                            format!("{} ({})", item.title, &id[..SHOWN_ID_PREFIX])
-                        })
-                        .collect(),
+                    many.iter().map(|item| (*item).clone()).collect(),
                 ));
             }
         }
@@ -102,14 +95,11 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_lists_title_and_id_prefix() {
+    fn ambiguous_returns_the_matches() {
         let items = [item(0x11, "Mail"), item(0x22, "mail")];
         assert_eq!(
             resolve(&items, "Mail"),
-            Err(CoreError::Ambiguous(vec![
-                "Mail (11111111)".to_owned(),
-                "mail (22222222)".to_owned()
-            ]))
+            Err(CoreError::Ambiguous(items.to_vec()))
         );
     }
 }

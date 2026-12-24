@@ -433,11 +433,11 @@ fn add_get_roundtrip() {
     let vault = personal(&mut session);
     let item = login("Bank", "alice", "hunter2", "https://bank.example");
     let id = session.add_item(vault, &item).unwrap();
-    assert!(same(&session.get_item(id).unwrap(), &item));
+    assert!(same(&session.get_item(id).unwrap().item, &item));
 
     let n = note("Wifi");
     let nid = session.add_item(vault, &n).unwrap();
-    assert!(same(&session.get_item(nid).unwrap(), &n));
+    assert!(same(&session.get_item(nid).unwrap().item, &n));
 }
 
 #[test]
@@ -448,7 +448,7 @@ fn items_survive_relock() {
     let id = session.add_item(vault, &item).unwrap();
     drop(session);
     let mut session = Session::unlock(&f.dir, &pw(PASSWORD)).unwrap();
-    assert!(same(&session.get_item(id).unwrap(), &item));
+    assert!(same(&session.get_item(id).unwrap().item, &item));
 }
 
 #[test]
@@ -472,7 +472,7 @@ fn update_bumps_revision() {
     assert_eq!(rev1, 1);
 
     let updated = login("Bank", "alice", "new", "https://bank.example");
-    session.update_item(id, &updated).unwrap();
+    session.update_item(id, 1, &updated).unwrap();
     let (rev2, key2, content2): (i64, Vec<u8>, Vec<u8>) = conn
         .query_row(
             "SELECT revision, sealed_item_key, sealed_content FROM items WHERE id = ?1",
@@ -484,7 +484,55 @@ fn update_bumps_revision() {
     // Same item key, fresh nonce.
     assert_eq!(key1, key2);
     assert_ne!(content1[..24], content2[..24]);
-    assert!(same(&session.get_item(id).unwrap(), &updated));
+    assert!(same(&session.get_item(id).unwrap().item, &updated));
+}
+
+/// Two sessions read the same state; only the first may write.
+#[test]
+fn update_and_delete_refuse_a_changed_item() {
+    let (f, mut first, _sk) = init();
+    let vault = personal(&mut first);
+    let id = first.add_item(vault, &note("one")).unwrap();
+    let mut second = Session::unlock(&f.dir, &pw(PASSWORD)).unwrap();
+    let seen = second.get_item(id).unwrap();
+    assert_eq!((seen.revision, seen.vault), (1, vault));
+
+    first.update_item(id, 1, &note("two")).unwrap();
+    for revision in [seen.revision, 3] {
+        let update = second.update_item(id, revision, &note("three"));
+        assert_eq!(update, Err(CoreError::Changed));
+        assert_eq!(second.delete_item(id, revision), Err(CoreError::Changed));
+    }
+    let seen = second.get_item(id).unwrap();
+    assert_eq!(seen.revision, 2);
+    assert!(same(&seen.item, &note("two")));
+    second.delete_item(id, seen.revision).unwrap();
+    // Gone rather than changed.
+    let update = first.update_item(id, 2, &note("four"));
+    assert_eq!(update, Err(CoreError::NotFound));
+}
+
+/// What can be told without the password.
+#[test]
+fn check_finds_an_unusable_vault() {
+    let (f, session, _sk) = init();
+    drop(session);
+    let db = data_root(&f).join("vault.db");
+    Session::check(&f.dir).unwrap();
+    fs::write(&db, vec![b'x'; 8192]).unwrap();
+    assert_integrity(Session::check(&f.dir));
+    // An empty file is no damaged vault; `init` says the same.
+    fs::write(&db, "").unwrap();
+    for error in [
+        Session::check(&f.dir).err(),
+        Session::unlock(&f.dir, &pw(PASSWORD)).err(),
+        Session::init(&f.dir, &pw(PASSWORD), KdfParams::MINIMUM).err(),
+    ] {
+        assert!(matches!(error, Some(CoreError::IncompleteInit(_))));
+    }
+    assert_eq!(fs::read(&db).unwrap(), b"");
+    fs::remove_file(&db).unwrap();
+    assert_eq!(Session::check(&f.dir), Err(CoreError::NotFound));
 }
 
 #[test]
@@ -494,14 +542,14 @@ fn delete_then_get_is_not_found() {
     let id = session
         .add_item(vault, &login("Bank", "alice", "pw", "https://bank.example"))
         .unwrap();
-    session.delete_item(id).unwrap();
+    session.delete_item(id, 1).unwrap();
     assert_eq!(session.get_item(id).unwrap_err(), CoreError::NotFound);
     assert!(session.list_items(None, None).unwrap().is_empty());
     assert_eq!(
-        session.update_item(id, &note("x")).unwrap_err(),
+        session.update_item(id, 1, &note("x")).unwrap_err(),
         CoreError::NotFound
     );
-    assert_eq!(session.delete_item(id).unwrap_err(), CoreError::NotFound);
+    assert_eq!(session.delete_item(id, 1).unwrap_err(), CoreError::NotFound);
 
     let conn = raw(&data_root(&f));
     let (content, deleted): (Vec<u8>, bool) = conn
@@ -606,10 +654,9 @@ fn resolve_ambiguous_lists_candidates() {
     match session.resolve_item("mail") {
         Err(CoreError::Ambiguous(found)) => {
             assert_eq!(found.len(), 2);
-            let all = found.join("\n");
-            assert!(all.contains("Mail work") && all.contains("Mail home"));
-            assert!(all.contains(&a.to_string()[..8]));
-            assert!(all.contains(&b.to_string()[..8]));
+            assert_eq!((found[0].id, found[0].title.as_str()), (b, "Mail home"));
+            assert_eq!((found[1].id, found[1].title.as_str()), (a, "Mail work"));
+            assert_eq!(found[0].vault, vault);
         }
         other => panic!("expected Ambiguous, got {other:?}"),
     }
@@ -645,7 +692,7 @@ fn change_password_then_unlock_with_new_only() {
         CoreError::Crypto
     );
     let mut session = Session::unlock(&f.dir, &pw("new password")).unwrap();
-    assert!(same(&session.get_item(id).unwrap(), &note("kept")));
+    assert!(same(&session.get_item(id).unwrap().item, &note("kept")));
 }
 
 #[test]
@@ -832,7 +879,11 @@ fn rollback_of_log_detected_via_stored_head() {
         .unwrap();
 
     session
-        .update_item(id, &login("Bank", "alice", "new", "https://bank.example"))
+        .update_item(
+            id,
+            1,
+            &login("Bank", "alice", "new", "https://bank.example"),
+        )
         .unwrap();
 
     // Roll the vault back to the snapshot; only the stored head remembers.
@@ -900,7 +951,7 @@ fn vault_deleted_flag_outside_log_detected() {
     conn.execute("UPDATE vaults SET deleted = 0 WHERE id = ?1", [work.0])
         .unwrap();
     // Bringing back a deleted one.
-    session.delete_vault(work).unwrap();
+    session.delete_vault(work, 1).unwrap();
     conn.execute("UPDATE vaults SET deleted = 0 WHERE id = ?1", [work.0])
         .unwrap();
     assert_integrity(session.list_vaults());
@@ -935,8 +986,8 @@ fn extra_or_missing_item_rows_detected() {
     // The withheld item itself is not reported as one that never existed.
     const MISSING: &str = "item recorded in the vault log is missing";
     assert_integrity_reason(session.get_item(b), MISSING);
-    assert_integrity_reason(session.update_item(b, &note("x")), MISSING);
-    assert_integrity_reason(session.delete_item(b), MISSING);
+    assert_integrity_reason(session.update_item(b, 1, &note("x")), MISSING);
+    assert_integrity_reason(session.delete_item(b, 1), MISSING);
 }
 
 #[test]
@@ -946,11 +997,11 @@ fn unknown_ids_are_not_found() {
     let unknown = maurus_core::Id([7; 16]);
     assert_eq!(session.get_item(unknown).unwrap_err(), CoreError::NotFound);
     assert_eq!(
-        session.update_item(unknown, &note("x")).unwrap_err(),
+        session.update_item(unknown, 1, &note("x")).unwrap_err(),
         CoreError::NotFound
     );
     assert_eq!(
-        session.delete_item(unknown).unwrap_err(),
+        session.delete_item(unknown, 1).unwrap_err(),
         CoreError::NotFound
     );
     assert_eq!(
@@ -987,7 +1038,7 @@ fn missing_vault_row_detected() {
     assert_integrity_reason(session.resolve_item("desk"), MISSING);
     assert_integrity_reason(session.add_item(work, &note("x")), MISSING);
     assert_integrity_reason(session.rename_vault(work, "x"), MISSING);
-    assert_integrity_reason(session.delete_vault(work), MISSING);
+    assert_integrity_reason(session.delete_vault(work, 1), MISSING);
     assert_integrity_reason(session.get_item(maurus_core::Id([7; 16])), MISSING);
 }
 
@@ -1096,7 +1147,7 @@ fn delete_item_fails_unchanged_while_locked() {
     let (f, mut session, _sk) = init();
     let (a, _b) = two_items(&mut session);
     let lock = hold_write_lock(&data_root(&f));
-    assert_eq!(session.delete_item(a).unwrap_err(), CoreError::Busy);
+    assert_eq!(session.delete_item(a, 1).unwrap_err(), CoreError::Busy);
     drop(lock);
     session.get_item(a).unwrap();
 }
@@ -1106,7 +1157,7 @@ fn delete_item_succeeds_during_a_read() {
     let (f, mut session, _sk) = init();
     let (a, b) = two_items(&mut session);
     let _reader = hold_read_snapshot(&data_root(&f));
-    session.delete_item(a).unwrap();
+    session.delete_item(a, 1).unwrap();
     assert_eq!(session.get_item(a).unwrap_err(), CoreError::NotFound);
     session.get_item(b).unwrap();
 }
@@ -1116,8 +1167,8 @@ fn update_item_succeeds_during_a_read() {
     let (f, mut session, _sk) = init();
     let (a, _b) = two_items(&mut session);
     let _reader = hold_read_snapshot(&data_root(&f));
-    session.update_item(a, &note("changed")).unwrap();
-    assert_eq!(session.get_item(a).unwrap().title, "changed");
+    session.update_item(a, 1, &note("changed")).unwrap();
+    assert_eq!(session.get_item(a).unwrap().item.title, "changed");
 }
 
 #[test]
@@ -1134,7 +1185,7 @@ fn delete_vault_succeeds_during_a_read() {
     let (f, mut session, _sk) = init();
     let vault = personal(&mut session);
     let _reader = hold_read_snapshot(&data_root(&f));
-    session.delete_vault(vault).unwrap();
+    session.delete_vault(vault, 1).unwrap();
     assert!(session.list_vaults().unwrap().is_empty());
 }
 
@@ -1145,7 +1196,7 @@ fn rename_and_delete_vault_truncate_the_wal() {
     let vault = personal(&mut session);
     session.rename_vault(vault, "Home").unwrap();
     assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
-    session.delete_vault(vault).unwrap();
+    session.delete_vault(vault, 2).unwrap();
     assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
 }
 
@@ -1283,7 +1334,7 @@ fn oversized_content_rejected() {
     largest.notes = secret(&"y".repeat(MAX_ITEM_PLAINTEXT - overhead - 2));
     assert!(encode_item(&largest).len() <= MAX_ITEM_PLAINTEXT);
     let id = session.add_item(vault, &largest).unwrap();
-    assert!(same(&session.get_item(id).unwrap(), &largest));
+    assert!(same(&session.get_item(id).unwrap().item, &largest));
 
     // A stored blob beyond the cap is refused before it is hashed or opened.
     let conn = raw(&data_root(&f));
@@ -1308,7 +1359,7 @@ fn vault_create_rename_delete() {
     );
     assert_eq!(
         session.create_vault("").unwrap_err(),
-        CoreError::InvalidInput("invalid vault name")
+        CoreError::InvalidInput("a vault name cannot be empty")
     );
     session.rename_vault(work, "Office").unwrap();
     let names: Vec<_> = session
@@ -1321,11 +1372,11 @@ fn vault_create_rename_delete() {
 
     let id = session.add_item(work, &note("desk")).unwrap();
     assert_eq!(
-        session.delete_vault(work).unwrap_err(),
+        session.delete_vault(work, 2).unwrap_err(),
         CoreError::InvalidInput("vault not empty")
     );
-    session.delete_item(id).unwrap();
-    session.delete_vault(work).unwrap();
+    session.delete_item(id, 1).unwrap();
+    session.delete_vault(work, 2).unwrap();
     assert_eq!(session.list_vaults().unwrap().len(), 1);
     assert_eq!(
         session.add_item(work, &note("x")).unwrap_err(),
@@ -1348,4 +1399,24 @@ fn secret_key_detects_replaced_file() {
     )
     .unwrap();
     assert!(matches!(session.secret_key(), Err(CoreError::Integrity(_))));
+}
+
+/// The name the caller has seen must still be the vault's when it is deleted.
+#[test]
+fn delete_vault_refuses_a_renamed_one() {
+    let (f, mut first, _sk) = init();
+    let work = first.create_vault("Work").unwrap();
+    let mut second = Session::unlock(&f.dir, &pw(PASSWORD)).unwrap();
+    let seen = second.get_vault(work).unwrap();
+    assert_eq!((seen.name.as_str(), seen.revision), ("Work", 1));
+
+    first.rename_vault(work, "Office").unwrap();
+    for revision in [seen.revision, 3] {
+        assert_eq!(second.delete_vault(work, revision), Err(CoreError::Changed));
+    }
+    let seen = second.get_vault(work).unwrap();
+    assert_eq!((seen.name.as_str(), seen.revision), ("Office", 2));
+    second.delete_vault(work, seen.revision).unwrap();
+    assert_eq!(first.get_vault(work), Err(CoreError::NotFound));
+    assert_eq!(first.delete_vault(work, 2), Err(CoreError::NotFound));
 }

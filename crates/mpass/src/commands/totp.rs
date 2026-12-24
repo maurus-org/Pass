@@ -1,0 +1,40 @@
+//! `totp`: the current one-time code of an item.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use maurus_core::{ItemKind, Zeroizing, totp_now};
+
+use super::item::{NO_ITEM_NAME, find};
+use super::{not_empty, unlock};
+use crate::error::CliError;
+use crate::render::{Piece, Safe, join, print, safe, warn};
+
+/// Prints the code alone to standard output, and to standard error whose it is
+/// and how long it lasts.
+pub fn run(query: &str) -> Result<(), CliError> {
+    not_empty(query, NO_ITEM_NAME)?;
+    let mut session = unlock()?;
+    let found = find(&mut session, query)?;
+    let ItemKind::Login {
+        totp: Some(secret), ..
+    } = &found.stored.item.kind
+    else {
+        return Err(CliError::Usage(format!(
+            "{} has no TOTP secret: `mpass edit` can add one to a login",
+            found.label.line().text()
+        )));
+    };
+    let (code, lasts) = current(secret)?;
+    warn(&[&found.label.line(), &", ", &lasts, &":"]);
+    print(&[&safe(&code)])
+}
+
+/// The current code, and for how long it is valid, in words.
+pub fn current(secret: &str) -> Result<(Zeroizing<String>, Safe), CliError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| CliError::Io("the system clock is not set".to_owned()))?;
+    let (code, left) = totp_now(secret, now.as_secs())?;
+    let lasts = join(&[&"valid for another ", &safe(&left.to_string()), &" s"]);
+    Ok((code, lasts))
+}

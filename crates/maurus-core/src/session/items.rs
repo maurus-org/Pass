@@ -4,7 +4,7 @@ use maurus_crypto::{ItemKey, open_content, open_item_key, seal_content, seal_ite
 
 use super::vaults::{all_vaults, load_live_vault};
 use super::verify::{VerifiedVault, append, load_vault, require_vault_rows, vault_key};
-use super::{ItemSummary, KeyCache, MAX_ITEM_PLAINTEXT, Me, Session, now};
+use super::{ItemSummary, KeyCache, MAX_ITEM_PLAINTEXT, Me, Session, StoredItem, now};
 use crate::{
     CoreError, EntryBody, Id, ItemId, ItemKind, ItemRow, ItemV1, Tx, VaultId, decode_item,
     encode_item, item_hash,
@@ -66,7 +66,7 @@ impl Session {
         })
     }
 
-    /// Replaces an item's content: revision + 1, sealed with a fresh nonce,
+    /// Replaces the content of the item read at `revision`: revision + 1, sealed with a fresh nonce,
     /// and an `ItemUpdate` log entry, in one transaction.
     ///
     /// The item key is kept while the item's key version is the vault's
@@ -79,15 +79,21 @@ impl Session {
     ///
     /// # Errors
     /// As [`Session::add_item`]; [`CoreError::NotFound`] for a missing or
-    /// deleted item.
-    pub fn update_item(&mut self, id: ItemId, item: &ItemV1) -> Result<(), CoreError> {
+    /// deleted item; [`CoreError::Changed`] if it is no longer at `revision`,
+    /// checked in the transaction that writes.
+    pub fn update_item(
+        &mut self,
+        id: ItemId,
+        revision: u64,
+        item: &ItemV1,
+    ) -> Result<(), CoreError> {
         let plaintext = encode_item(item);
         if plaintext.len() > MAX_ITEM_PLAINTEXT {
             return Err(CoreError::InvalidInput("item is too large"));
         }
         let (store, cache, me) = self.parts();
         store.tx(|tx| {
-            let (verified, row) = load_live_item(tx, &me, cache, id)?;
+            let (verified, row) = load_item_at(tx, &me, cache, id, revision)?;
             let vault = verified.id();
             let revision = next_revision(&row)?;
             let key_version = verified.log.latest_key_version();
@@ -129,7 +135,7 @@ impl Session {
         Ok(())
     }
 
-    /// Deletes an item: the row becomes a tombstone (revision + 1, sealed key
+    /// Deletes the item read at `revision`: the row becomes a tombstone (revision + 1, sealed key
     /// and content emptied) and an `ItemDelete` entry is logged, in one
     /// transaction. Then the write-ahead log is truncated, so the old
     /// ciphertext does not linger there. That last step is best effort: once
@@ -137,14 +143,16 @@ impl Session {
     ///
     /// # Errors
     /// [`CoreError::NotFound`] for a missing or deleted item;
+    /// [`CoreError::Changed`] if it is no longer at `revision`, checked in the
+    /// transaction that writes;
     /// [`CoreError::Integrity`] if its vault fails verification, or if the
     /// item's row is missing from a vault whose log records it;
     /// [`CoreError::Busy`] if another process keeps the database locked.
     /// Nothing was deleted then.
-    pub fn delete_item(&mut self, id: ItemId) -> Result<(), CoreError> {
+    pub fn delete_item(&mut self, id: ItemId, revision: u64) -> Result<(), CoreError> {
         let (store, cache, me) = self.parts();
         store.tx(|tx| {
-            let (verified, row) = load_live_item(tx, &me, cache, id)?;
+            let (verified, row) = load_item_at(tx, &me, cache, id, revision)?;
             let revision = next_revision(&row)?;
             tx.put_item(&ItemRow {
                 revision,
@@ -169,17 +177,21 @@ impl Session {
         Ok(())
     }
 
-    /// The item, after its whole vault is verified.
+    /// The item, its vault and its revision, after the whole vault is verified.
     ///
     /// # Errors
     /// [`CoreError::NotFound`] for a missing or deleted item;
     /// [`CoreError::Integrity`] if its vault fails verification or the item
     /// does not decrypt to a valid item.
-    pub fn get_item(&mut self, id: ItemId) -> Result<ItemV1, CoreError> {
+    pub fn get_item(&mut self, id: ItemId) -> Result<StoredItem, CoreError> {
         let (store, cache, me) = self.parts();
         store.tx(|tx| {
             let (verified, row) = load_live_item(tx, &me, cache, id)?;
-            open_item(cache, &verified, &row)
+            Ok(StoredItem {
+                item: open_item(cache, &verified, &row)?,
+                vault: row.vault_id,
+                revision: row.revision,
+            })
         })
     }
 
@@ -256,6 +268,21 @@ fn load_live_item(
         ))?;
     if row.deleted || verified.meta.deleted {
         return Err(CoreError::NotFound);
+    }
+    Ok((verified, row))
+}
+
+/// [`load_live_item`], if the item is still at `revision`.
+fn load_item_at(
+    tx: &Tx<'_>,
+    me: &Me<'_>,
+    cache: &mut KeyCache,
+    id: ItemId,
+    revision: u64,
+) -> Result<(VerifiedVault, ItemRow), CoreError> {
+    let (verified, row) = load_live_item(tx, me, cache, id)?;
+    if row.revision != revision {
+        return Err(CoreError::Changed);
     }
     Ok((verified, row))
 }

@@ -19,7 +19,10 @@ pub use error::CoreError;
 pub use generator::{CharsetOpts, generate_passphrase, generate_password};
 pub use ids::{AccountId, Id, ItemId, VaultId};
 pub use model::{CustomField, ItemKind, ItemV1, Level};
-pub use session::{ItemSummary, MAX_ITEM_PLAINTEXT, PasswordChanged, Session};
+pub use session::{
+    ItemSummary, MAX_ITEM_PLAINTEXT, PasswordChanged, Session, StoredItem, StoredVault,
+    check_vault_name,
+};
 pub use store::{AccountRow, HeadRow, ItemRow, Store, Tx, VaultRow, WrapRow};
 pub use totp::totp_now;
 pub use vault_log::{

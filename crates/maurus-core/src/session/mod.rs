@@ -41,8 +41,9 @@ use maurus_crypto::{AccountKeys, PublicIdentity, VaultKey};
 use zeroize::{Zeroize, Zeroizing};
 
 pub use account::PasswordChanged;
+pub use meta::check_vault_name;
 
-use crate::{AccountId, DataDir, ItemId, Store, VaultId};
+use crate::{AccountId, DataDir, ItemId, ItemV1, Store, VaultId};
 
 /// The largest encoded item ([`crate::encode_item`]) accepted, in bytes.
 /// Larger items are refused on write, and stored content larger than the
@@ -140,6 +141,28 @@ impl Session {
         };
         (&mut self.store, &mut self.vault_keys, me)
     }
+}
+
+/// An item as it was read. Its `Debug` prints no secrets.
+#[derive(Debug, Clone)]
+pub struct StoredItem {
+    /// The item.
+    pub item: ItemV1,
+    /// The vault that holds it.
+    pub vault: VaultId,
+    /// Which state of the item this is. Pass it to [`Session::update_item`] or
+    /// [`Session::delete_item`], which refuse if it is no longer the latest.
+    pub revision: u64,
+}
+
+/// A vault as it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredVault {
+    /// Its name.
+    pub name: String,
+    /// Which state of the name this is. Pass it to [`Session::delete_vault`],
+    /// which refuses if it is no longer the latest.
+    pub revision: u64,
 }
 
 /// What a listing shows of an item. Never holds the password or any other

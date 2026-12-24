@@ -4,6 +4,8 @@ use std::fmt;
 
 use maurus_core::CoreError;
 
+use crate::render::Label;
+
 /// Why a command failed.
 ///
 /// No variant may carry secret data.
@@ -12,6 +14,7 @@ pub enum CliError {
     /// There is no terminal to prompt on.
     NoTty,
     /// There is no clipboard to copy to.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for copying, still to come"))]
     NoClipboard,
     /// The data directory holds no vault.
     NoVault,
@@ -25,6 +28,17 @@ pub enum CliError {
     Harden(&'static str),
     /// The command or an answer was not acceptable. Never repeats a secret.
     Usage(String),
+    /// The item or vault that was asked for does not exist: what to do, not
+    /// escaped.
+    NoMatch(String),
+    /// Several items or vaults match: these.
+    Ambiguous(Vec<Label>),
+    /// It is not clear which vault an item is for: why, and the vaults.
+    WhichVault(&'static str, Vec<Label>),
+    /// Another program got in the way: what was not done, not escaped.
+    Conflict(String),
+    /// There is a database but no `secret-key` file: the path it should have.
+    NoSecretKey(String),
     /// Reading or writing failed. Only the text of an
     /// [`std::io::ErrorKind`] or a path may go in here.
     Io(String),
@@ -37,18 +51,27 @@ impl CliError {
     #[must_use]
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::Usage(_) | Self::Cancelled | Self::Harden(_) | Self::NoVault | Self::Io(_) => 1,
+            Self::Usage(_)
+            | Self::Cancelled
+            | Self::Harden(_)
+            | Self::NoVault
+            | Self::WhichVault(..)
+            | Self::Io(_) => 1,
             Self::UnlockFailed => 2,
             Self::NoClipboard => 3,
+            Self::NoMatch(_) | Self::Ambiguous(_) => 5,
+            Self::Conflict(_) => 6,
+            Self::NoSecretKey(_) => 7,
             Self::NoTty => 8,
             Self::Core(error) => match error {
                 CoreError::Io(_)
                 | CoreError::InvalidInput(_)
                 | CoreError::OutOfMemory
+                | CoreError::UnsupportedVersion
                 | CoreError::Locked => 1,
                 CoreError::Integrity(_) | CoreError::Crypto => 4,
                 CoreError::NotFound | CoreError::Ambiguous(_) => 5,
-                CoreError::Busy => 6,
+                CoreError::Busy | CoreError::Changed => 6,
                 CoreError::IncompleteInit(_) => 7,
             },
         }
@@ -61,16 +84,17 @@ impl From<CoreError> for CliError {
     }
 }
 
-/// The message for the user. The titles of [`CoreError::Ambiguous`] are left
-/// out: they come from a vault and must be escaped by the caller.
+/// The message for the user, not escaped yet. The caller lists the matches of
+/// [`CliError::Ambiguous`] and the vaults of [`CliError::WhichVault`] after
+/// it, one a line.
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let damaged = |f: &mut fmt::Formatter<'_>, reason: &str| {
             write!(
                 f,
                 "Vault integrity check failed: {reason}. The data may be damaged or \
-                 tampered with. Do not trust this vault; restore a backup copy of the \
-                 data directory."
+                 tampered with. Do not rely on it. Move the whole data directory aside and \
+                 KEEP it, then restore a backup into an empty one."
             )
         };
         match self {
@@ -87,6 +111,19 @@ impl fmt::Display for CliError {
             }
             Self::Harden(what) => write!(f, "could not protect this process: {what}"),
             Self::Usage(what) => f.write_str(what),
+            Self::WhichVault(text, _) => f.write_str(text),
+            Self::Ambiguous(_) => {
+                f.write_str("more than one match: use one of these id prefixes instead")
+            }
+            Self::NoMatch(text) | Self::Conflict(text) => f.write_str(text),
+            Self::NoSecretKey(path) => write!(
+                f,
+                "{path} is missing, and without it this vault cannot be unlocked. Restore the \
+                 file from a backup of the data directory. If you still have the Secret Key you \
+                 wrote down, you can make the file again: with a text editor, create {path} \
+                 holding only the key, M1-..., on one line, and then set its mode to 0600 \
+                 (chmod 600)."
+            ),
             Self::Io(cause) => write!(f, "input/output error: {cause}"),
             Self::Core(CoreError::Integrity(reason)) => damaged(f, reason),
             Self::Core(CoreError::Crypto) => damaged(f, &CoreError::Crypto.to_string()),
@@ -123,10 +160,28 @@ mod tests {
             (core(CoreError::Ambiguous(vec![])), 5),
             (core(CoreError::Busy), 6),
             (core(CoreError::IncompleteInit("x".into())), 7),
+            (CliError::NoMatch("x".into()), 5),
+            (CliError::Ambiguous(vec![]), 5),
+            (CliError::WhichVault("x", vec![]), 1),
+            (CliError::Conflict("x".into()), 6),
+            (CliError::NoSecretKey("x".into()), 7),
+            (core(CoreError::Changed), 6),
+            (core(CoreError::UnsupportedVersion), 1),
             (CliError::NoTty, 8),
         ] {
             assert_eq!(error.exit_code(), code, "{error:?}");
         }
+    }
+
+    /// Someone in a panic must not overwrite what could be recovered.
+    #[test]
+    fn damaged_data_is_to_be_kept() {
+        assert_eq!(
+            CliError::from(CoreError::Integrity("reason")).to_string(),
+            "Vault integrity check failed: reason. The data may be damaged or tampered with. \
+             Do not rely on it. Move the whole data directory aside and KEEP it, then restore \
+             a backup into an empty one."
+        );
     }
 
     #[test]

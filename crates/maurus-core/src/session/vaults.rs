@@ -3,9 +3,9 @@
 use maurus_crypto::{Grant, VaultKey, seal_vault_meta, sign_grant};
 use sha2::{Digest, Sha256};
 
-use super::meta::{VaultMeta, check_name, same_name};
+use super::meta::{VaultMeta, check_vault_name, same_name};
 use super::verify::{VerifiedVault, append, load_vault, require_vault_rows, vault_key};
-use super::{KeyCache, Me, Session};
+use super::{KeyCache, Me, Session, StoredVault};
 use crate::{
     CoreError, EntryBody, Id, Level, LogEntry, Store, Tx, VaultId, VaultRow, WrapRow, verify_chain,
 };
@@ -52,6 +52,23 @@ impl Session {
         })
     }
 
+    /// A vault's name and the revision of its metadata, after the whole vault
+    /// is verified.
+    ///
+    /// # Errors
+    /// [`CoreError::NotFound`] for a missing or deleted vault;
+    /// [`CoreError::Integrity`] if verification fails.
+    pub fn get_vault(&mut self, id: VaultId) -> Result<StoredVault, CoreError> {
+        let (store, cache, me) = self.parts();
+        store.tx(|tx| {
+            let vault = load_live_vault(tx, &me, cache, id)?;
+            Ok(StoredVault {
+                revision: meta_revision(&vault)?,
+                name: vault.meta.name,
+            })
+        })
+    }
+
     /// Renames a vault: a new metadata revision, sealed under the latest key
     /// version, and its log entry, in one transaction. Truncating the
     /// write-ahead log afterwards is best effort: once the change is
@@ -62,7 +79,7 @@ impl Session {
     /// [`CoreError::InvalidInput`] as for [`Session::create_vault`];
     /// [`CoreError::Integrity`] if verification fails.
     pub fn rename_vault(&mut self, id: VaultId, name: &str) -> Result<(), CoreError> {
-        check_name(name)?;
+        check_vault_name(name)?;
         let (store, cache, me) = self.parts();
         store.tx(|tx| {
             let vault = load_live_vault(tx, &me, cache, id)?;
@@ -77,7 +94,8 @@ impl Session {
         Ok(())
     }
 
-    /// Deletes an empty vault.
+    /// Deletes an empty vault, if it is still as read at `revision`
+    /// ([`Session::get_vault`]).
     ///
     /// The deletion is a new metadata revision whose sealed content marks the
     /// vault deleted, so it is signed like any other change. The vault row,
@@ -89,11 +107,16 @@ impl Session {
     /// # Errors
     /// [`CoreError::InvalidInput`]`("vault not empty")` if it holds live
     /// items; [`CoreError::NotFound`] for a missing or deleted vault;
+    /// [`CoreError::Changed`] if it was renamed since, checked in the
+    /// transaction that writes;
     /// [`CoreError::Integrity`] if verification fails.
-    pub fn delete_vault(&mut self, id: VaultId) -> Result<(), CoreError> {
+    pub fn delete_vault(&mut self, id: VaultId, revision: u64) -> Result<(), CoreError> {
         let (store, cache, me) = self.parts();
         store.tx(|tx| {
             let vault = load_live_vault(tx, &me, cache, id)?;
+            if meta_revision(&vault)? != revision {
+                return Err(CoreError::Changed);
+            }
             if vault.live_items().next().is_some() {
                 return Err(CoreError::InvalidInput("vault not empty"));
             }
@@ -116,7 +139,7 @@ pub(super) fn create_vault_in(
     cache: &mut KeyCache,
     name: &str,
 ) -> Result<VaultId, CoreError> {
-    check_name(name)?;
+    check_vault_name(name)?;
     let (vault_id, key) = store.tx(|tx| {
         ensure_unique(tx, me, cache, name, None)?;
         let vault_id = Id::random();
@@ -249,6 +272,16 @@ fn ensure_unique(
     Ok(())
 }
 
+/// The revision of a vault's present metadata.
+fn meta_revision(vault: &VerifiedVault) -> Result<u64, CoreError> {
+    let state = vault.log.meta();
+    state
+        .map(|state| state.revision())
+        .ok_or(CoreError::Integrity(
+            "vault metadata is missing from the log",
+        ))
+}
+
 /// Stores a new metadata revision of a verified vault, sealed under the latest
 /// key version, with its log entry.
 fn write_meta(
@@ -261,11 +294,8 @@ fn write_meta(
     let key_version = vault.log.latest_key_version();
     let key = vault_key(cache, vault.id(), key_version, &vault.log)?;
     let sealed_meta = seal_vault_meta(key, &meta.encode());
-    let revision = vault
-        .log
-        .meta()
-        .map(|state| state.revision())
-        .and_then(|revision| revision.checked_add(1))
+    let revision = meta_revision(vault)?
+        .checked_add(1)
         .ok_or(CoreError::Integrity("vault metadata revision overflow"))?;
     let meta_hash = Sha256::digest(&sealed_meta).into();
     tx.put_vault(&VaultRow {
