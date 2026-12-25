@@ -43,9 +43,10 @@ fn in_effect(changed: &PasswordChanged) -> Vec<&'static dyn Piece> {
     }
     // The account keys stay the same: they are only sealed again.
     parts.push(
-        &"\nMake a new backup, then delete the ones you made before. Whoever has one of those and \
-          your old password can open not only that backup, but any later copy of your vault too. \
-          See `mpass passwd --help`.",
+        &"\nMake a new backup under a new name, check that it opens, then delete the ones you \
+          made before. Whoever has one of those and your old password can open not only that \
+          backup, but any later copy of your vault too. `mpass export --help` tells how to make \
+          a backup; see also `mpass passwd --help`.",
     );
     parts
 }
@@ -95,7 +96,10 @@ mod tests {
         };
         for text in [text(true), text(false)] {
             assert!(text.starts_with("Your new master password is now in effect.\n"));
-            assert!(text.contains("\nMake a new backup, then delete the ones you made before."));
+            assert!(text.contains(
+                "\nMake a new backup under a new name, check that it opens, then delete the ones \
+                 you made before."
+            ));
             assert!(text.contains("any later copy of your vault too"));
         }
         assert!(!text(true).contains("remain on this disk"));

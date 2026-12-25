@@ -2196,7 +2196,7 @@ fn e2e_passwd_then_unlock() {
     let (code, shown) = term.finish();
     assert_eq!(code, 0, "{shown}");
     assert!(
-        shown.contains("\nYour new master password is now in effect.\r\nMake a new backup, then"),
+        shown.contains("\nYour new master password is now in effect.\r\nMake a new backup under"),
         "{shown}"
     );
     assert!(shown.contains("too short") && shown.contains("do not match"));
@@ -2483,6 +2483,9 @@ fn e2e_export_help_says_how_to_back_up() {
         "An encrypted export has limits: 64 MiB, 1,000 vaults, 100,000 items",
         "copy the WHOLE data directory while mpass is not running",
         "restore it into an empty directory",
+        "Give every copy a new name",
+        "opens with the master password of the time it was made",
+        "`MPASS_DATA_DIR=COPY mpass list`",
         "vault.db-wal",
         "holds your Secret Key, so only your master password protects it",
         "(chmod 700)",
@@ -2569,10 +2572,11 @@ fn e2e_passwd_help_names_its_limit() {
     let help = String::from_utf8(output.stdout).unwrap();
     let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
     for part in [
-        "any later copy of your vault too. Make a new backup, then delete the ones you made before.",
+        "any later copy of your vault too. Make a new backup under a new name, check that it opens \
+         (see `mpass export --help`), then delete the ones you made before.",
         "change the passwords and other secrets in them, such as TOTP secrets and recovery codes",
         "If someone may already have both, a new master password does not help.",
-        "Make a new vault with `mpass init` in another directory",
+        "Make a new vault with `mpass init`, with a new master password, in another directory",
     ] {
         assert!(help.contains(part), "{part}: {help}");
     }

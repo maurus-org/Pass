@@ -881,6 +881,8 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
 
+    use sha2::{Digest, Sha256};
+
     use super::*;
 
     fn temp_db() -> (tempfile::TempDir, PathBuf) {
@@ -916,6 +918,34 @@ mod tests {
             updated: 11,
             deleted: false,
         }
+    }
+
+    /// [`Store::open`] compares the schema of a file, text for text, with what the
+    /// migration creates. So after any change of its `CREATE` statements, even of a
+    /// comment or a space in one, no vault made before would open.
+    ///
+    /// If this fails, undo the change. A new schema needs a new `SCHEMA_VERSION`, and
+    /// a way to bring existing vaults to it; only then does a new hash belong here.
+    #[test]
+    fn schema_is_pinned() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATION).unwrap();
+        let id: i64 = conn
+            .pragma_query_value(None, "application_id", |row| row.get(0))
+            .unwrap();
+        let version = schema_version(&conn).unwrap();
+        let mut text = format!("{id} {version:?}\n");
+        for row in schema(&conn).unwrap() {
+            text.push_str(&format!("{row:?}\n"));
+        }
+        let hash: String = Sha256::digest(&text)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            hash, "486ebdac447c94323b302409c62ec720b6c0855cad7c7ead8e18a6228b27494b",
+            "the schema is now:\n{text}"
+        );
     }
 
     #[test]

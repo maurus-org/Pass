@@ -32,13 +32,14 @@ const PASSWD: &str = "\
 Your vaults, items, Secret Key and account keys stay the same; the keys are only
 locked again with the new password. So whoever has a copy of the data directory
 from before the change AND the old password can open that copy, and with the keys
-in it any later copy of your vault too. Make a new backup, then delete the ones
-you made before.
+in it any later copy of your vault too. Make a new backup under a new name, check
+that it opens (see `mpass export --help`), then delete the ones you made before.
 
 If someone may already have both, a new master password does not help. Make a new
-vault with `mpass init` in another directory (set MPASS_DATA_DIR), add your items
-there, and change the passwords and other secrets in them, such as TOTP secrets
-and recovery codes, on every site: the old ones are known.";
+vault with `mpass init`, with a new master password, in another directory (set
+MPASS_DATA_DIR), add your items there, and change the passwords and other
+secrets in them, such as TOTP secrets and recovery codes, on every site: the old
+ones are known.";
 
 const EXPORT: &str = "\
 FILE must not exist yet. Only you can read it (mode 0600). It holds every item
@@ -59,7 +60,12 @@ An encrypted export has limits: 64 MiB, 1,000 vaults, 100,000 items, and
 To make a backup that keeps the same account, copy the WHOLE data directory while
 mpass is not running, and restore it into an empty directory that only you can
 open (chmod 700). If it is open to others, mpass refuses it and prints the
-command to run. The data directory is $MPASS_DATA_DIR if that is set, else
+command to run. Give every copy a new name: copied onto an older one, it can end
+up inside that. A copy opens with the master password of the time it was made.
+Check it with `MPASS_DATA_DIR=COPY mpass list`, COPY being its full path, before
+you delete older ones.
+
+The data directory is $MPASS_DATA_DIR if that is set, else
 $XDG_DATA_HOME/maurus-pass, else ~/.local/share/maurus-pass. A copy of only
 vault.db and secret-key can lack changes that are still in vault.db-wal, and
 restoring next to a vault.db-wal that was left there can apply the wrong ones.
