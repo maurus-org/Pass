@@ -5,7 +5,7 @@ use maurus_core::{CharsetOpts, generate_passphrase, generate_password};
 use super::copy;
 use crate::cli::GenArgs;
 use crate::error::CliError;
-use crate::render::{print, safe, warn};
+use crate::render::{print_first, safe, warn};
 
 /// Characters of a password.
 pub const DEFAULT_LENGTH: usize = 20;
@@ -50,7 +50,7 @@ pub fn run(args: &GenArgs) -> Result<(), CliError> {
         };
         return copy(&generated, &safe(what), "`mpass gen` without --copy");
     }
-    print(&[&safe(&generated)])
+    print_first(&safe(&generated))
 }
 
 /// The entropy of a generated password, in bits.

@@ -3061,10 +3061,13 @@ fn e2e_no_item_can_draw_a_row_of_its_own() {
     assert!(!text.contains("deadbeef  "), "{text}");
 }
 
-/// The terminal is told not to wrap a row, in case it draws a character wider than
-/// `mpass` expects. Nothing else is told so, and no file gets such codes.
+/// The terminal is told not to wrap a row that it could make wider than `mpass`
+/// expects. No other text is told so, and no file gets such codes. Should Ctrl-C
+/// have left the terminal like that, the next question ends it.
 #[test]
 fn e2e_rows_are_not_wrapped_by_the_terminal() {
+    const OFF: &str = "\u{1b}[?7l";
+    const ON: &str = "\u{1b}[?7h";
     let home = Home::with(|session| add(session, &mail()));
     let file = export_of(&home, "file", |session| {
         // Vowel signs, which some terminals give a column each.
@@ -3089,21 +3092,27 @@ fn e2e_rows_are_not_wrapped_by_the_terminal() {
     let import = ["import", file.as_str()];
     let replies = [(ASK_IMPORT_PASSPHRASE, PASSPHRASE), (ASK_IMPORT, "n")];
     for (args, replies, rows) in [
-        (&["list"][..], &[][..], 3),
-        (&["vault", "list"], &[], 2),
-        (&["rm", "ai"], &[], 3),
+        (&["list"][..], &[][..], 1),
+        (&["vault", "list"], &[], 0),
+        (&["rm", "ai"], &[], 1),
         // One item is no list.
         (&["show", "Mail\u{bbe}"], &[], 0),
-        // The line of the vault, and two titles that clash.
-        (&import, &replies, 3),
+        // One of the two titles that clash.
+        (&import, &replies, 1),
     ] {
         let shown = run(Some("xterm"), args, replies);
-        let codes = shown.matches('\u{1b}').count();
-        assert_eq!(codes, 2 * rows, "{args:?}: {shown:?}");
+        assert_eq!(shown.matches(OFF).count(), rows, "{args:?}: {shown:?}");
+        let mut questions = vec![ASK_PASSWORD];
+        questions.extend(replies.iter().map(|(question, _)| *question));
+        for question in questions {
+            assert!(shown.contains(&format!("{ON}{question}")), "{shown:?}");
+        }
+        let others = shown.replace(OFF, "").replace(ON, "");
+        assert!(!others.contains('\u{1b}'), "{args:?}: {shown:?}");
         // Off right before a row, and on again right after it.
         let whole = shown
             .split("\r\n")
-            .filter(|line| line.starts_with("\u{1b}[?7l") && line.ends_with("\u{1b}[?7h"));
+            .filter(|line| line.starts_with(OFF) && line.ends_with(ON));
         assert_eq!(whole.count(), rows, "{args:?}: {shown:?}");
         for term in [None, Some("dumb")] {
             let shown = run(term, args, replies);
@@ -3125,6 +3134,51 @@ fn e2e_rows_are_not_wrapped_by_the_terminal() {
     }
 }
 
+/// As on some serial lines.
+#[test]
+fn e2e_terminal_without_a_width_wraps_no_row() {
+    let home = with_mail();
+    for (args, row) in [
+        (&["list"][..], "  Mail  alice  https://mail.example"),
+        (&["vault", "list"], "  Personal"),
+    ] {
+        for (width, codes) in [(0, true), (80, false)] {
+            let mut command = home.command(MPASS, args);
+            command.env("TERM", "xterm");
+            let mut term = Term::start_with(command, width);
+            term.answer(ASK_PASSWORD, PASSWORD);
+            let shown = term.finish().1;
+            assert!(shown.contains(row), "{shown:?}");
+            assert_eq!(shown.contains("\u{1b}[?7l"), codes, "{width}: {shown:?}");
+            let whole = shown.contains(&format!("{row}\u{1b}[?7h\r\n"));
+            assert_eq!(whole, codes, "{width}: {shown:?}");
+        }
+    }
+}
+
+/// It asks nothing first, and its end must not be missing if an interrupted list
+/// has left the terminal so that it does not wrap.
+#[test]
+fn e2e_gen_makes_the_terminal_wrap_again() {
+    const ON: &str = "\u{1b}[?7h";
+    let home = Home::empty();
+    for (term, code) in [("xterm", ON), ("dumb", "")] {
+        let mut command = home.command(MPASS, &["gen", "--length", "128", "--no-symbols"]);
+        command.env("TERM", term);
+        let shown = Term::start(command).finish().1;
+        let password = shown.strip_prefix(code).unwrap().trim_end();
+        assert_eq!(password.len(), 128, "{shown:?}");
+        assert!(password.bytes().all(|b| b.is_ascii_alphanumeric()));
+    }
+    // Not where it would become a part of the password.
+    let script = r#"TERM=xterm "$0" gen --no-symbols > "$1""#;
+    let (path, out) = target(&home, "out");
+    assert_eq!(home.script(script, &[&out]).finish(), (0, String::new()));
+    let text = fs::read_to_string(path).unwrap();
+    assert_eq!(text.trim_end().len(), 20);
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+}
+
 #[test]
 fn e2e_list_help_explains_what_is_changed() {
     let home = Home::empty();
@@ -3137,7 +3191,14 @@ fn e2e_list_help_explains_what_is_changed() {
                  \\u{...}.",
             ][..],
         ),
-        (&["--help"], &["are written as \\u{...}."]),
+        (
+            &["--help"],
+            &[
+                "In titles, names and lists, characters that could deceive you, such as curly \
+                 quotes, repeated spaces and invisible characters, are written as \\u{...}. \
+                 Elsewhere, only control characters and invisible ones are.",
+            ],
+        ),
     ] {
         let help = String::from_utf8(home.plain(args).stdout).unwrap();
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");

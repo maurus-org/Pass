@@ -145,8 +145,8 @@ pub fn list(query: Option<&str>, vault: Option<&str>) -> Result<(), CliError> {
     // enough: on a terminal, the text of an item could fill its line, go on in the
     // next and look like another row there. What prevents this is that `Row` cuts
     // each one to the width of the terminal, and tells the terminal not to wrap
-    // it. Escaping “ and repeated spaces does not: it only keeps one column from
-    // passing for several within its own row.
+    // one that it could show wider. Escaping “ and repeated spaces does not: it only
+    // keeps one column from passing for several within its own row.
     let vaults = match vault {
         Some(_) => Vec::new(),
         None => session.list_vaults()?,

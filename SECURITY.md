@@ -148,9 +148,12 @@ does not provide these protections yet.
   user names and the names of vaults and fields, “ and ” are escaped too, as are
   spaces at the ends and repeated ones, so that they cannot imitate columns.
   Where several items or vaults are listed on a terminal, each line is cut to its
-  width, so that none can wrap and draw what looks like another. The terminal is
-  also told not to wrap these lines, in case it shows a character wider than
-  `mpass` expects, unless `TERM` is unset or `dumb`. `mpass` cannot prevent
+  width, so that none can wrap and draw what looks like another. If the terminal
+  could show a line wider than `mpass` expects, it is also told not to wrap it,
+  unless `TERM` is unset or `dumb`. That concerns long lines with, for example,
+  East Asian letters or emoji. Ctrl-C while such a line is being shown can leave the
+  terminal so that it cuts long lines off instead of wrapping them. The next question
+  of `mpass` ends that, and so does the command `reset`. `mpass` cannot prevent
   wrapping if the window is made narrower afterwards. Output to a file or a pipe
   is not cut: a pager that wraps lines can still show the rest of one as a line of its
   own.

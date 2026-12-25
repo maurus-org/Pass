@@ -43,8 +43,26 @@ const CUT_OFF: &str = "\u{2026}";
 const WRAP_OFF: &str = "\x1b[?7l";
 /// To go on in the next line again, as terminals do at first.
 const WRAP_ON: &str = "\x1b[?7h";
-/// Of a terminal that does not say how wide it is.
+/// Assumed of a terminal that does not say how wide it is.
 const DEFAULT_WIDTH: usize = 80;
+
+/// How wide a terminal is, in columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Width {
+    Known(usize),
+    /// It does not say, as on some serial lines.
+    Unknown,
+}
+
+impl Width {
+    /// To cut lines to: a guess if it is not known.
+    pub fn columns(self) -> usize {
+        match self {
+            Self::Known(columns) => columns,
+            Self::Unknown => DEFAULT_WIDTH,
+        }
+    }
+}
 
 /// A part of the output that is safe to show.
 pub trait Piece: private::Sealed {
@@ -387,13 +405,17 @@ fn columns(text: &str) -> usize {
 
 /// Terminals do not agree on this. A character counted too narrow would let a row
 /// wrap, so the most that any is known to use is what counts: 2 for what is wide
-/// only in East Asian settings (which “, ” and … are too, and Greek and Cyrillic
-/// letters), and for all symbols that may be shown as emoji. Marks that combine
-/// with the letter before take no column in most terminals, but some give those
-/// that show something of their own, such as vowel signs, a column too.
+/// only in East Asian settings (which “, ” and … are too), and for all symbols that
+/// may be shown as emoji. Letters are not wide for that reason alone: Greek and
+/// Cyrillic ones count as 1. Marks that combine with the letter before take no
+/// column in most terminals, but some give those that show something of their own,
+/// such as vowel signs, a column too.
 fn char_columns(c: char) -> usize {
     match c {
         ' '..='~' => 1,
+        // Accented Latin letters. Most terminals give them one, but counted like
+        // this, as in [`most_columns`], they never need [`WRAP_OFF`].
+        '\u{A1}'..='\u{24F}' => 2,
         '\u{2190}'..='\u{2BFF}' | '\u{1F000}'.. => 2,
         // Marks for East Asian letters, as wide as those.
         '\u{302A}'..='\u{302F}' | '\u{3099}'..='\u{309A}' | '\u{16FE0}'..='\u{16FFF}' => 2,
@@ -403,6 +425,35 @@ fn char_columns(c: char) -> usize {
             Some(0) | None => 2,
             Some(width) => width,
         },
+    }
+}
+
+/// How many columns the text takes at the very most, without relying on what is
+/// known about characters: none is wider than two, or, in a terminal that does not
+/// know UTF-8, than it has bytes. Of the marks of this program only the first byte
+/// shows there, and of “…” the last one.
+fn most_columns(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            '“' | '”' | '…' => 2,
+            c => c.len_utf8(),
+        })
+        .sum()
+}
+
+/// Whether a terminal of the kind `term` knows [`WRAP_OFF`] and [`WRAP_ON`].
+fn knows_codes(term: Option<&OsStr>) -> bool {
+    term.is_some_and(|term| !term.is_empty() && term != "dumb")
+}
+
+/// To be written before a question: what makes this terminal wrap lines again, if a
+/// command was stopped in the middle of a [`Row`]. Else the end of a long secret
+/// could be missing from what is shown after it, unnoticed.
+pub fn wrap_again() -> &'static str {
+    if knows_codes(std::env::var_os("TERM").as_deref()) {
+        WRAP_ON
+    } else {
+        ""
     }
 }
 
@@ -489,21 +540,26 @@ impl Row {
         }
     }
 
-    /// The line as it is written to a terminal of `width` columns, or to something
-    /// else.
+    /// The line as it is written to a terminal of this `width`, or to something else.
     ///
-    /// The terminal is told not to wrap it. Should it draw a character wider than
-    /// [`char_columns`] says, the end of the line is lost, but nothing of it comes
-    /// into the next one.
-    pub fn shown(&self, width: Option<usize>) -> Safe {
+    /// If the terminal could draw it wider than [`char_columns`] says, or its own width
+    /// is not known, it is told not to wrap it: then the end of the line is lost, but
+    /// nothing of it comes into the next one. Not told so otherwise, because Ctrl-C makes the terminal's driver
+    /// drop what is not shown yet, and with it the code to wrap lines again. That
+    /// also happens after `mpass` has ended, so that it could not prevent it.
+    pub fn shown(&self, width: Option<Width>) -> Safe {
         self.shown_on(width, std::env::var_os("TERM").as_deref())
     }
 
     /// `term` is the kind of the terminal, if it is known.
-    fn shown_on(&self, width: Option<usize>, term: Option<&OsStr>) -> Safe {
-        let line = self.fit(width);
-        let knows_codes = term.is_some_and(|term| !term.is_empty() && term != "dumb");
-        if width.is_some() && knows_codes {
+    fn shown_on(&self, width: Option<Width>, term: Option<&OsStr>) -> Safe {
+        let line = self.fit(width.map(Width::columns));
+        let could_wrap = match width {
+            Some(Width::Known(columns)) => most_columns(line.text()) > columns,
+            Some(Width::Unknown) => true,
+            None => false,
+        };
+        if could_wrap && knows_codes(term) {
             join(&[&WRAP_OFF, &line, &WRAP_ON])
         } else {
             line
@@ -532,17 +588,18 @@ impl Row {
 }
 
 /// The width of the terminal that `stream` is, or `None` if it is none.
-pub fn terminal_width(stream: impl AsFd) -> Option<usize> {
+pub fn terminal_width(stream: impl AsFd) -> Option<Width> {
     isatty(&stream).then(|| {
         let size = tcgetwinsize(&stream).ok();
         let width = size.map(|size| usize::from(size.ws_col));
-        width.filter(|&width| width > 0).unwrap_or(DEFAULT_WIDTH)
+        let width = width.filter(|&width| width > 0);
+        width.map_or(Width::Unknown, Width::Known)
     })
 }
 
 /// [`terminal_width`] of standard output.
 #[expect(clippy::disallowed_methods, reason = "writes nothing")]
-pub fn output_width() -> Option<usize> {
+pub fn output_width() -> Option<Width> {
     terminal_width(std::io::stdout())
 }
 
@@ -575,9 +632,21 @@ pub fn print(parts: &[&dyn Piece]) -> Result<(), CliError> {
     write_line(std::io::stdout(), parts)
 }
 
+/// [`print()`] for a value that is shown without any question before it, which
+/// would do what [`wrap_again`] is for.
+///
+/// # Errors
+/// As [`print()`].
+pub fn print_first(value: &Safe) -> Result<(), CliError> {
+    match output_width() {
+        Some(_) => print(&[&wrap_again(), value]),
+        None => print(&[value]),
+    }
+}
+
 /// [`terminal_width`] of standard error.
 #[expect(clippy::disallowed_methods, reason = "writes nothing")]
-pub fn error_width() -> Option<usize> {
+pub fn error_width() -> Option<Width> {
     terminal_width(std::io::stderr())
 }
 
@@ -942,6 +1011,18 @@ mod tests {
                             let lines = wrapped(line.text(), width, measure);
                             assert_eq!(lines.len(), 1, "{width} {n}: {lines:?}");
                         }
+                        // Not even if a character is as wide as it has bytes, or the
+                        // terminal is told not to wrap it.
+                        let shown =
+                            row.shown_on(Some(Width::Known(width)), Some(OsStr::new("xterm")));
+                        if !shown.text().starts_with(WRAP_OFF) {
+                            let bytes = |c: char| match c {
+                                '\u{201c}' | '\u{201d}' | '\u{2026}' => 2,
+                                c => c.len_utf8(),
+                            };
+                            let lines = wrapped(shown.text(), width, bytes);
+                            assert_eq!(lines.len(), 1, "{width} {n}: {lines:?}");
+                        }
                     }
                     // Elsewhere it may wrap, and the rest still is no such row.
                     for text in [name(&forged), label(&forged, None).line()] {
@@ -969,24 +1050,60 @@ mod tests {
         assert_eq!(columns("\u{302e}\u{302f}"), 4);
     }
 
+    /// Only if it is needed: whoever presses Ctrl-C in the middle of such a row
+    /// has a terminal that no longer wraps.
     #[test]
-    fn a_terminal_is_told_not_to_wrap_a_row() {
+    fn a_terminal_is_told_not_to_wrap_a_row_that_could() {
         let id = Id([0xab; 16]);
-        let row = Row::item("", &id, None, "Mail", &[]);
-        let shown = |width, term: Option<&str>| {
-            let shown = row.shown_on(width, term.map(OsStr::new));
+        let row = |title: &str| Row::item("", &id, None, title, &[]);
+        let shown = |title: &str, width: Option<usize>, term: Option<&str>| {
+            let shown = row(title).shown_on(width.map(Width::Known), term.map(OsStr::new));
             shown.text().to_owned()
         };
-        for width in [5, 80] {
-            let line = row.fit(Some(width)).text().to_owned();
+        // Characters of three and four bytes, cut or just not. Two columns each, but
+        // three and four in a terminal that does not know UTF-8.
+        for (title, width) in [
+            ("\u{65e5}".repeat(50), 80),
+            ("\u{65e5}".repeat(20), 69),
+            ("\u{1f511}".repeat(20), 89),
+            ("\u{bbe}".repeat(30), 80),
+        ] {
+            let line = row(&title).fit(Some(width)).text().to_owned();
             let expected = format!("\x1b[?7l{line}\x1b[?7h");
-            assert_eq!(shown(Some(width), Some("xterm-256color")), expected);
+            assert_eq!(shown(&title, Some(width), Some("xterm-256color")), expected);
             for term in [None, Some(""), Some("dumb")] {
-                assert_eq!(shown(Some(width), term), line);
+                assert_eq!(shown(&title, Some(width), term), line);
             }
+            // Not a terminal, whatever it is called.
+            assert!(!shown(&title, None, Some("xterm")).contains('\u{1b}'));
         }
-        // Not a terminal, whatever it is called.
-        assert_eq!(shown(None, Some("xterm")), "abababab  Mail");
+        // Letters whose width is certain, however many, and others with room enough.
+        for (title, width) in [
+            ("Mail".to_owned(), 14),
+            ("x".repeat(100), 80),
+            ("Contrase\u{f1}a ".repeat(20), 80),
+            ("\u{65e5}".repeat(20), 70),
+            ("\u{1f511}".repeat(20), 90),
+        ] {
+            let line = row(&title).fit(Some(width)).text().to_owned();
+            assert_eq!(shown(&title, Some(width), Some("xterm")), line);
+        }
+    }
+
+    /// One that reports no width gets the code for every row, whatever is in it: it
+    /// may be narrower than the usual 80 columns.
+    #[test]
+    fn a_terminal_of_unknown_width_is_told_not_to_wrap_any_row() {
+        let row = Row::item("", &Id([0xab; 16]), None, &"x".repeat(100), &[]);
+        let cut = row.fit(Some(80)).text().to_owned();
+        let shown = |width, term: &str| {
+            let shown = row.shown_on(Some(width), Some(OsStr::new(term)));
+            shown.text().to_owned()
+        };
+        let codes = format!("\x1b[?7l{cut}\x1b[?7h");
+        assert_eq!(shown(Width::Unknown, "xterm"), codes);
+        assert_eq!(shown(Width::Unknown, "dumb"), cut);
+        assert_eq!(shown(Width::Known(80), "xterm"), cut);
     }
 
     #[test]

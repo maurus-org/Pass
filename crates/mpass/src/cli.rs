@@ -17,8 +17,9 @@ prefix that `mpass list` shows works in place of a title and gives nothing away.
 
 Everything else, passwords above all, is asked for on the terminal.
 
-In what is shown of your items, characters that could deceive you, such as curly
-quotes, repeated spaces and invisible characters, are written as \\u{...}.";
+In titles, names and lists, characters that could deceive you, such as curly
+quotes, repeated spaces and invisible characters, are written as \\u{...}.
+Elsewhere, only control characters and invisible ones are.";
 
 const LIST: &str = "\
 On a terminal, every item takes one line, and … marks a text that was cut: `mpass

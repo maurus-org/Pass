@@ -20,7 +20,9 @@ use super::export::{io_error, shown};
 use super::{again, confirm, name_entry, tell, tell_or_warn, unlock, while_busy};
 use crate::error::CliError;
 use crate::prompt::{prompt_secret, tty_width, uninterrupted};
-use crate::render::{Piece, Row, Safe, error_width, join, name_in_row, safe, short_id, warn};
+use crate::render::{
+    Piece, Row, Safe, Width, error_width, join, name_in_row, safe, short_id, warn,
+};
 
 /// Vaults that are listed one by one.
 const LISTED: usize = 20;
@@ -213,7 +215,7 @@ fn nothing_imported(error: CliError) -> CliError {
 }
 
 /// A line for each of the first vaults, and one for the others.
-fn list(vaults: &[PlannedVault], line: fn(&PlannedVault) -> Row, width: Option<usize>) -> Safe {
+fn list(vaults: &[PlannedVault], line: fn(&PlannedVault) -> Row, width: Option<Width>) -> Safe {
     let (listed, others) = vaults.split_at(vaults.len().min(LISTED));
     let mut lines: Vec<Safe> = listed
         .iter()
@@ -290,7 +292,7 @@ fn number(n: usize) -> Safe {
 
 /// Which imported items could be found in place of the user's own, of all that
 /// would come in `vaults` vaults, for a terminal of `width` columns.
-fn clash_warning(clashes: &Clashes, vaults: usize, width: Option<usize>) -> Option<Safe> {
+fn clash_warning(clashes: &Clashes, vaults: usize, width: Option<Width>) -> Option<Safe> {
     const LIMITED: &str = "There were too many titles to compare them all, so other imported \
                            items may have a title that is a part of one of yours. ";
     const EXAMPLE: &str = "For example, `mpass get bank` would find an imported “bank” before \

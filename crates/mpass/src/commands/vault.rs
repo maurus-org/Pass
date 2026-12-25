@@ -36,7 +36,7 @@ pub fn run(command: VaultCommand) -> Result<(), CliError> {
             // Shorter on a narrow terminal, so that the end of the name is not cut
             // off: it can say that the vault was imported.
             let room = output_width().map_or(SHORT, |width| {
-                width.saturating_sub(BESIDE_NAME).clamp(16, SHORT)
+                width.columns().saturating_sub(BESIDE_NAME).clamp(16, SHORT)
             });
             for (id, name) in &vaults {
                 print_row(&Row::vault(id, name, room))?;

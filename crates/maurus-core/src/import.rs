@@ -265,6 +265,8 @@ fn find_clashes<'a>(
     imported: impl Iterator<Item = &'a str>,
     budget: usize,
 ) -> Clashes {
+    #[cfg(test)]
+    BUDGET.set(budget);
     // All titles as one text, so that one search looks at them all. None holds
     // a line break, so nothing is found across two of them.
     let mut all = String::new();
@@ -334,6 +336,8 @@ fn is_part(all: &str, title: &str) -> bool {
 thread_local! {
     /// How many bytes [`is_part`] was given.
     static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The budget of the last search.
+    static BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1033,6 +1037,13 @@ mod tests {
             assert_eq!(clashes.examples, examples);
             assert_eq!(clashes.count, examples.len());
         }
+
+        // What an import really allows. Written out, as a larger number would make a
+        // hostile file take longer.
+        Account::with_item("mine")
+            .plan(vec![vault("a", &["x"])])
+            .unwrap();
+        assert_eq!(BUDGET.get(), 512 * 1024 * 1024);
 
         // Exactly enough: two titles of two bytes, and what separates them.
         let existing = ["ab".to_owned(), "cd".to_owned()];

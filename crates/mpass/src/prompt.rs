@@ -46,7 +46,7 @@ use rustix::termios::{
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::CliError;
-use crate::render::{Piece, Safe, join, safe, short_quoted, terminal_width};
+use crate::render::{Piece, Safe, Width, join, safe, short_quoted, terminal_width, wrap_again};
 
 /// Common passwords of at least [`MIN_PASSWORD_CHARS`] characters, one a line,
 /// folded as by [`fold`], sorted. See `data/README.md`.
@@ -151,7 +151,7 @@ pub fn uninterrupted<T>(work: impl FnOnce() -> Result<T, CliError>) -> Result<T,
 }
 
 /// How wide the terminal is that [`print_to_tty`] writes to, if there is one.
-pub fn tty_width() -> Option<usize> {
+pub fn tty_width() -> Option<Width> {
     let tty = open_terminal(Path::new(TTY)).ok();
     tty.and_then(terminal_width)
 }
@@ -203,6 +203,7 @@ fn with_tty<T>(
     // A descriptor of its own, because writing should wait.
     let input = open_terminal_with(Path::new(TTY), OFlags::NONBLOCK)?;
     let mode = PromptMode::set(&tty, &input, echo)?;
+    show(&mut &tty, wrap_again())?;
     ask(&mut WipedReader::new(&mode), &mut &tty)
 }
 
@@ -1032,7 +1033,7 @@ mod tests {
         let (_, shown) = ask(&format!("a\n\nit's\x1b[A 2\n{long}\n\x04y\n"));
         let start = r"Line 3, “it's\u{1b}[A 2”, was left out: the input holds a control";
         assert!(shown.contains(start), "{shown}");
-        let start = format!("Line 4, “{}\u{2026}” [shortened], was", "\u{e4}".repeat(40));
+        let start = format!("Line 4, “{}\u{2026}” [shortened], was", "\u{e4}".repeat(20));
         assert!(shown.contains(&start), "{shown}");
         assert!(!shown.contains("goes at the end"), "{shown}");
 
