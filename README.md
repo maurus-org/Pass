@@ -232,6 +232,11 @@ it: pasted into a terminal, it could run commands. The clipboard has limits:
 [SECURITY.md](SECURITY.md) has the details, all known limits, and how to report a
 problem in private.
 
+## Testing
+
+[TESTING.md](TESTING.md) lists every command and a set of steps to try, for people who
+test `mpass`.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

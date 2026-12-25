@@ -261,4 +261,5 @@ proof by themselves.
 ## Reporting a vulnerability
 
 Report it privately, through the repository's Security tab, "Report a vulnerability". Do
-not open a public issue.
+not describe it in a public issue. If that button is missing, open an issue that says
+only that you want to report a security problem, without any detail.
