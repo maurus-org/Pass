@@ -312,7 +312,7 @@ fn find_clashes<'a>(
             };
             left = rest;
         }
-        if equal || all.contains(&lower) {
+        if equal || is_part(&all, &lower) {
             clashes.count += count;
             clashes.titles += 1;
             if clashes.examples.len() < Clashes::MAX_EXAMPLES {
@@ -321,6 +321,19 @@ fn find_clashes<'a>(
         }
     }
     clashes
+}
+
+/// Whether `title` is somewhere in `all`. Takes time in proportion to both.
+fn is_part(all: &str, title: &str) -> bool {
+    #[cfg(test)]
+    COMPARED.set(COMPARED.get() + all.len() + title.len());
+    all.contains(title)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many bytes [`is_part`] was given.
+    static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -996,18 +1009,30 @@ mod tests {
 
     #[test]
     fn clash_search_is_bounded() {
-        // 1,000 titles of 100 KB each, against as many.
-        let title = |n: usize| format!("{n:06}{}", "a".repeat(100_000));
-        let existing: Vec<String> = (0..1000).map(title).collect();
-        let imported: Vec<String> = (1000..2000).map(title).collect();
-        let all = imported.iter().map(String::as_str).chain(["00001"]);
-        let start = std::time::Instant::now();
-        let clashes = find_clashes(&existing, all, CLASH_BUDGET);
-        assert!(!clashes.complete);
-        // The shortest was compared all the same.
-        assert_eq!((clashes.count, clashes.examples), (1, vec!["00001".into()]));
-        println!("{:?} for the whole budget", start.elapsed());
-        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+        // Long titles that differ in a number only, against as many. A time limit
+        // would only measure the computer.
+        let title = |n: usize| format!("{n:06}{}", "a".repeat(1000));
+        let existing: Vec<String> = (0..300).map(title).collect();
+        let imported: Vec<String> = (300..600).map(title).collect();
+        let imported = || imported.iter().map(String::as_str).chain(["00001"]);
+        let search = |title: &str| 300 * (1006 + 1) + title.len();
+        let (short, long) = (search("00001"), search(&title(0)));
+        for (budget, compared) in [
+            (short - 1, 0),
+            // The shortest is compared first.
+            (short, short),
+            (short + long - 1, short),
+            (short + 10 * long, short + 10 * long),
+            (short + 11 * long - 1, short + 10 * long),
+        ] {
+            COMPARED.set(0);
+            let clashes = find_clashes(&existing, imported(), budget);
+            assert_eq!(COMPARED.get(), compared, "{budget}");
+            assert!(!clashes.complete);
+            let examples: &[&str] = if compared > 0 { &["00001"] } else { &[] };
+            assert_eq!(clashes.examples, examples);
+            assert_eq!(clashes.count, examples.len());
+        }
 
         // Exactly enough: two titles of two bytes, and what separates them.
         let existing = ["ab".to_owned(), "cd".to_owned()];

@@ -1859,7 +1859,7 @@ fn hang_up(command: &[&str], answers: &[(&str, &str)]) {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        if start.elapsed() > Duration::from_secs(20) {
+        if start.elapsed() > TIMEOUT {
             child.kill().unwrap();
             panic!("still running: {command:?} {answers:?}");
         }

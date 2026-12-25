@@ -213,7 +213,7 @@ impl OnTty {
     pub fn wait_for_echo_off(&mut self) {
         let start = Instant::now();
         while self.echoes() {
-            if start.elapsed() > Duration::from_secs(5) {
+            if start.elapsed() > TIMEOUT {
                 let _ = self.child.kill();
                 panic!("{}: the echo stays on", self.test);
             }

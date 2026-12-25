@@ -24,7 +24,7 @@
 
 use std::fmt;
 
-use maurus_crypto::{Aad, KdfParams, Salt, aad, derive_export_key, open, seal};
+use maurus_crypto::{Aad, KdfParams, Key32, Salt, aad, derive_export_key, open, seal};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use subtle::ConstantTimeEq;
@@ -213,7 +213,7 @@ fn seal_vaults(
     check_exportable(vaults)?;
     let params = KdfParams::DEFAULT;
     let salt = Salt::random();
-    let key = derive_export_key(passphrase, &salt, &params)?;
+    let key = file_key(passphrase, &salt, &params)?;
     let header = encode_header(&params, &salt);
     let sealed = seal(&key, &file_aad(&header), &encode(vaults));
     Ok([&header[..], &sealed].concat())
@@ -247,10 +247,27 @@ pub fn decrypt_export(bytes: &[u8], passphrase: &SecretString) -> Result<Export,
         .filter(|(_, sealed)| sealed.len() >= SEAL_OVERHEAD)
         .ok_or(CoreError::Crypto)?;
     let (params, salt) = decode_header(header).ok_or(CoreError::Crypto)?;
-    let key = derive_export_key(passphrase, &salt, &params)?;
+    let key = file_key(passphrase, &salt, &params)?;
     let plaintext = open(&key, &file_aad(header), sealed)?;
     let vaults = decode(plaintext.expose())?;
     Ok(Export { vaults })
+}
+
+/// The key of a file. Takes most of the time and memory that a small one needs.
+fn file_key(
+    passphrase: &SecretString,
+    salt: &Salt,
+    params: &KdfParams,
+) -> Result<Key32, CoreError> {
+    #[cfg(test)]
+    DERIVED.set(DERIVED.get() + 1);
+    Ok(derive_export_key(passphrase, salt, params)?)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many keys this thread has begun to derive.
+    static DERIVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Refuses what [`decrypt_export`] or [`Session::plan_import`] would.
@@ -1076,14 +1093,13 @@ mod tests {
     #[test]
     fn a_file_cut_short_is_refused_before_the_key_derivation() {
         let header = encode_header(&KdfParams::DEFAULT, &Salt([5; 16]));
-        let start = std::time::Instant::now();
-        // The key would take many seconds for all of them.
+        DERIVED.set(0);
         for len in (0..SEAL_OVERHEAD).chain([0, 24]) {
             let file = [&header[..], &vec![0; len]].concat();
             let result = open_file(&file, &pw(PASSPHRASE));
             assert_eq!(result, Err(CoreError::Crypto), "{len}");
         }
-        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(DERIVED.get(), 0);
     }
 
     /// If it cannot be told, there is no export.
@@ -1199,7 +1215,7 @@ mod tests {
     #[test]
     fn decrypt_export_refuses_parameters_above_default() {
         let (min, max) = (KdfParams::MINIMUM, KdfParams::DEFAULT);
-        let start = std::time::Instant::now();
+        DERIVED.set(0);
         for (m_kib, t, p) in [
             (max.m_kib + 1, max.t, max.p),
             (max.m_kib, max.t + 1, max.p),
@@ -1216,13 +1232,14 @@ mod tests {
             let result = open_file(&file, &pw(PASSPHRASE));
             assert_eq!(result, Err(BAD_PARAMETERS), "{params:?}");
         }
-        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(DERIVED.get(), 0);
         // The range itself, with both ends.
         for params in [min, max] {
             let key = derive_export_key(&pw(PASSPHRASE), &Salt([5; 16]), &params).unwrap();
             let file = sealed(&params, &key, &encode(&vector_vaults()));
             assert_eq!(open_file(&file, &pw(PASSPHRASE)), Ok(vector_vaults()));
         }
+        assert_eq!(DERIVED.get(), 2);
     }
 
     const VAULTS: &str = "an export can have at most 1,000 vaults";
