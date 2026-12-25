@@ -544,9 +544,10 @@ impl Row {
     ///
     /// If the terminal could draw it wider than [`char_columns`] says, or its own width
     /// is not known, it is told not to wrap it: then the end of the line is lost, but
-    /// nothing of it comes into the next one. Not told so otherwise, because Ctrl-C makes the terminal's driver
-    /// drop what is not shown yet, and with it the code to wrap lines again. That
-    /// also happens after `mpass` has ended, so that it could not prevent it.
+    /// nothing of it comes into the next one. Not told so otherwise, because Ctrl-C
+    /// makes the terminal's driver drop what is not shown yet, and with it the code
+    /// to wrap lines again. That also happens after `mpass` has ended, so that it
+    /// could not prevent it.
     pub fn shown(&self, width: Option<Width>) -> Safe {
         self.shown_on(width, std::env::var_os("TERM").as_deref())
     }

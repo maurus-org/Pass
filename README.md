@@ -11,7 +11,12 @@ and no graphical program yet. They are planned; see the
 expert has audited it. Think about that before you trust it with passwords that
 matter, and keep another copy of what you cannot afford to lose.
 
-License: not chosen yet. <!-- TODO: the owner decides. -->
+Copyright (C) 2026 Maurus
+
+License: GNU General Public License, version 3 only (`GPL-3.0-only`), see
+[LICENSE](LICENSE). Two data files keep their own licenses: the
+[passphrase word list](crates/maurus-core/data/README.md) and the
+[list of common passwords](crates/mpass/data/README.md).
 
 ## Install
 
@@ -66,8 +71,8 @@ install -Dm755 target/release/mpass ~/.local/bin/mpass
    `show bank` finds the item whose title contains "bank", in any case. If several
    do, `mpass` lists them. Secrets are masked until you add `--reveal`.
 
-Every command that opens your vault asks for the master password. No program keeps your vault open in
-the background.
+Every command that opens your vault asks for the master password. No program
+keeps your vault open in the background.
 
 ## Daily use
 

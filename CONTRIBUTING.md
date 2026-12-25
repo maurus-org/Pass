@@ -32,5 +32,6 @@ is not constant in time. Never enable it in a production build. Release builds w
 
 ## Dependencies
 
-Permissive licenses only (see `deny.toml`). Never copy code from Proton (GPL-3).
+Permissive licenses only (see `deny.toml`). The project itself is
+GPL-3.0-only, and so is whatever you contribute. Never copy code from Proton (GPL-3).
 Declare versions in `[workspace.dependencies]` and commit `Cargo.lock`.
