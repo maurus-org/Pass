@@ -104,7 +104,9 @@ Notes end with Ctrl-D on an empty line. If you paste text with Windows line ends
 
 If the disk is full, reading still works, and saving offers to try again once you have
 made room. Reading also works from a disk or directory that cannot be written, such as
-a mounted backup.
+a mounted backup, but not if it holds a `vault.db-wal` that is not empty and no
+`vault.db-shm`, or only the second: then copy the directory to a disk that can be
+written first.
 
 ## The Secret Key
 

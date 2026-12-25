@@ -160,7 +160,7 @@ fn ask(plan: &ImportPlan) -> Result<(), CliError> {
     if let Some(warning) = controls_warning(with_controls) {
         tell(&[&warning])?;
     }
-    if let Some(warning) = many_warning(items().count()) {
+    if let Some(warning) = many_warning(plan.items_after()) {
         tell(&[&warning])?;
     }
     if let Some(limit) = plan.export_limit() {
@@ -193,11 +193,13 @@ fn controls_warning(count: usize) -> Option<Safe> {
     ]))
 }
 
+/// If the user would have `count` items, their own included.
 fn many_warning(count: usize) -> Option<Safe> {
     let text = join(&[
+        &"You would then have ",
         &items(count),
-        &" are many: `mpass list` and most other commands will be slow with them, and items can \
-          only be removed one by one.",
+        &". That is a lot: `mpass list` and most other commands will be slow with them, and items \
+          can only be removed one by one.",
     ]);
     (count > MANY).then_some(text)
 }
@@ -440,7 +442,10 @@ mod tests {
     fn many_items_are_warned_about() {
         assert!(many_warning(5000).is_none());
         let text = many_warning(5001).unwrap();
-        assert!(text.text().starts_with("5001 items are many: "));
+        assert!(
+            text.text()
+                .starts_with("You would then have 5001 items. That is a lot: ")
+        );
         assert!(text.text().ends_with("only be removed one by one."));
         assert!(controls_warning(0).is_none());
         let text = controls_warning(1).unwrap();

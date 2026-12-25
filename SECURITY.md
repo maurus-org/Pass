@@ -131,7 +131,8 @@ Not protected against:
     marked "(imported)". If it has none, vaults keep their names, and one called
     like an existing empty vault fills it.
   - It says how many items have a value with control characters, which could run
-    commands if pasted into a terminal, and warns of more than 5,000 items.
+    commands if pasted into a terminal, and warns if there would be more than 5,000
+    items, yours included.
   - It shows what would be added and asks first, and warns of imported titles that
     a command could find in place of yours. That search is limited; if it could
     not compare all titles, it says so, but it always finds equal ones, whatever
@@ -151,6 +152,9 @@ Not protected against:
 
 - Titles, user names, web addresses and the names of vaults and custom fields are not
   wiped from memory.
+- Ctrl-C while the vault is being unlocked ends `mpass` at once. The password and any
+  keys derived so far are then not wiped by `mpass`: they stay in memory that goes back
+  to the system. No core dump is written.
 - Some libraries leave copies on the stack that `mpass` cannot wipe:
   - `argon2`: the first blocks of each lane, and its final output.
   - `chacha20`: the HChaCha20 subkey of each message.

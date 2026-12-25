@@ -438,16 +438,28 @@ fn write_meta(
     vault: &VerifiedVault,
     meta: &VaultMeta,
 ) -> Result<(), CoreError> {
+    write_encoded_meta(tx, me, cache, vault, &meta.encode(), meta.deleted)
+}
+
+/// [`write_meta`] for metadata that is encoded already.
+fn write_encoded_meta(
+    tx: &Tx<'_>,
+    me: &Me<'_>,
+    cache: &KeyCache,
+    vault: &VerifiedVault,
+    encoded: &[u8],
+    deleted: bool,
+) -> Result<(), CoreError> {
     let key_version = vault.log.latest_key_version();
     let key = vault_key(cache, vault.id(), key_version, &vault.log)?;
-    let sealed_meta = seal_vault_meta(key, &meta.encode());
+    let sealed_meta = seal_vault_meta(key, encoded);
     let revision = meta_revision(vault)?
         .checked_add(1)
         .ok_or(CoreError::Integrity("vault metadata revision overflow"))?;
     let meta_hash = Sha256::digest(&sealed_meta).into();
     tx.put_vault(&VaultRow {
         sealed_meta,
-        deleted: meta.deleted,
+        deleted,
         ..vault.row.clone()
     })?;
     append(
@@ -504,5 +516,56 @@ mod tests {
         assert_eq!(session.list_vaults().unwrap_err(), REFUSED);
         assert_eq!(session.list_items(None, None).unwrap_err(), REFUSED);
         assert_eq!(session.get_item(item_id).unwrap_err(), REFUSED);
+    }
+
+    /// Signed like any other, by a version of mpass that this one does not know.
+    #[test]
+    fn metadata_of_an_unknown_encoding_is_not_damaged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = DataDir {
+            root: tmp.path().join("data"),
+        };
+        let password = SecretString::from("pw".to_owned());
+        let (mut session, _) = Session::init(&dir, &password, KdfParams::MINIMUM).unwrap();
+        let id = session.list_vaults().unwrap()[0].0;
+        let item = ItemV1 {
+            title: "mine".into(),
+            kind: ItemKind::Note,
+            notes: String::new().into(),
+            fields: Vec::new(),
+        };
+        let item_id = session.add_item(id, &item).unwrap();
+        let (store, cache, me) = session.parts();
+        store
+            .tx(|tx| {
+                let vault = load_vault(tx, &me, cache, id)?;
+                write_encoded_meta(tx, &me, cache, &vault, b"\x02\x00newer", false)
+            })
+            .unwrap();
+
+        const UNKNOWN: CoreError = CoreError::UnsupportedVersion;
+        assert_eq!(session.list_vaults().unwrap_err(), UNKNOWN);
+        assert_eq!(session.get_vault(id).unwrap_err(), UNKNOWN);
+        assert_eq!(session.get_item(item_id).unwrap_err(), UNKNOWN);
+        assert_eq!(session.rename_vault(id, "Mine"), Err(UNKNOWN));
+        assert_eq!(session.add_item(id, &item).unwrap_err(), UNKNOWN);
+
+        // Whoever edits the database cannot pass damage off as that.
+        let execute = |sql: &str| {
+            let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+            assert_eq!(conn.execute(sql, []).unwrap(), 1);
+        };
+        execute("UPDATE items SET revision = 2");
+        assert_eq!(
+            session.list_vaults().unwrap_err(),
+            CoreError::Integrity("item revision does not match the vault log")
+        );
+        execute("UPDATE items SET revision = 1");
+        assert_eq!(session.list_vaults().unwrap_err(), UNKNOWN);
+        execute("UPDATE vaults SET sealed_meta = zeroblob(length(sealed_meta))");
+        assert_eq!(
+            session.list_vaults().unwrap_err(),
+            CoreError::Integrity("vault metadata does not match the vault log")
+        );
     }
 }

@@ -31,10 +31,17 @@ impl VaultMeta {
     /// Decodes stored metadata. The bytes were authenticated, but are refused
     /// unless they are exactly what [`VaultMeta::encode`] writes for a valid
     /// name.
+    ///
+    /// # Errors
+    /// [`CoreError::UnsupportedVersion`] for an unknown version;
+    /// [`CoreError::Integrity`] for anything else.
     pub fn decode(bytes: &[u8]) -> Result<VaultMeta, CoreError> {
         const MALFORMED: CoreError = CoreError::Integrity("vault metadata is malformed");
-        let [META_V1, deleted, name @ ..] = bytes else {
-            return Err(MALFORMED);
+        let (deleted, name) = match bytes {
+            [META_V1, deleted, name @ ..] => (deleted, name),
+            [] | [META_V1] => return Err(MALFORMED),
+            // It is what its author signed, so it is not damaged.
+            _ => return Err(CoreError::UnsupportedVersion),
         };
         let deleted = match deleted {
             0 => false,
@@ -108,13 +115,17 @@ mod tests {
             &b""[..],
             b"\x01",
             b"\x01\x00",
-            b"\x02\x00name",
             b"\x01\x02name",
             b"\x01\x00\xff",
             b"\x01\x00 name",
             b"\x01\x00na\x07me",
         ] {
-            assert!(VaultMeta::decode(bad).is_err(), "{bad:?}");
+            let error = VaultMeta::decode(bad).err();
+            assert!(matches!(error, Some(CoreError::Integrity(_))), "{bad:?}");
+        }
+        for unknown in [&b"\x00"[..], b"\x02", b"\x02\x00name", b"\xff\xff"] {
+            let error = VaultMeta::decode(unknown).err();
+            assert_eq!(error, Some(CoreError::UnsupportedVersion), "{unknown:?}");
         }
     }
 

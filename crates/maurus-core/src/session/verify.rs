@@ -59,7 +59,8 @@ pub(super) fn require_vault_rows(tx: &Tx<'_>) -> Result<(), CoreError> {
 /// [`CoreError::NotFound`] if there is no trace of such a vault (deleted ones
 /// are returned, marked in `meta`); [`CoreError::Integrity`] if any check
 /// fails, or if the row is missing while other rows still mention a vault
-/// without one.
+/// without one; [`CoreError::UnsupportedVersion`] if the checks pass, but the
+/// metadata has an encoding that is not known.
 pub(super) fn load_vault(
     tx: &Tx<'_>,
     me: &Me<'_>,
@@ -149,12 +150,6 @@ pub(super) fn load_vault(
     let meta_key = vault_key(cache, vault_id, meta_state.key_version(), &log)?;
     let opened = open_vault_meta(meta_key, &row.sealed_meta)
         .map_err(|_| CoreError::Integrity("vault metadata does not decrypt"))?;
-    let meta = VaultMeta::decode(opened.expose())?;
-    if meta.deleted != row.deleted {
-        return Err(CoreError::Integrity(
-            "vault deletion does not match the vault log",
-        ));
-    }
 
     // (e) Every item row against the log, and the log against the rows.
     let mut items = BTreeMap::new();
@@ -168,6 +163,15 @@ pub(super) fn load_vault(
     if items.len() != log.items().len() {
         return Err(CoreError::Integrity(
             "item recorded in the vault log is missing",
+        ));
+    }
+
+    // (f) What the metadata says. Last, so that metadata of a version that is
+    // not known here does not keep any damage from being noticed.
+    let meta = VaultMeta::decode(opened.expose())?;
+    if meta.deleted != row.deleted {
+        return Err(CoreError::Integrity(
+            "vault deletion does not match the vault log",
         ));
     }
     // `delete_vault` refuses a vault that holds items, so this one was not

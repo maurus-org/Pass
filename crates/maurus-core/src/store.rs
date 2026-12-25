@@ -166,6 +166,15 @@ struct Stamp {
     changed: (i64, i64),
 }
 
+/// A file next to the database, without which it may not be complete.
+#[derive(Debug, PartialEq, Eq)]
+enum SideFile {
+    /// The write-ahead log.
+    Log(PathBuf),
+    /// The index of one.
+    Index(PathBuf),
+}
+
 impl Stamp {
     fn of(meta: &fs::Metadata) -> Self {
         Self {
@@ -273,19 +282,18 @@ impl Store {
             }
         }
         let read_only = cannot_write_beside(path);
-        if read_only && !needs_side_files(path)? {
+        let side_file = if read_only {
+            needed_side_file(path)?
+        } else {
+            None
+        };
+        if read_only && side_file.is_none() {
             return Store::open_unchanging(path, stamp);
         }
         let conn = match Store::open_as(path, Mode::Shared) {
             Err(CoreError::DiskFull) => Store::open_as(path, Mode::Alone)?,
-            // Without them, an older state would pass for the present one.
-            Err(CoreError::Io(_) | CoreError::ReadOnly) if read_only => {
-                return Err(CoreError::Io(format!(
-                    "{}-wal can hold changes that are not in the database yet, and reading them \
-                     takes a data directory that can be written: copy the whole directory to a \
-                     disk where it can be",
-                    path.display()
-                )));
+            Err(CoreError::Io(_) | CoreError::ReadOnly) if let Some(file) = side_file => {
+                return Err(CoreError::Io(why_not_read(&file)));
             }
             conn => conn?,
         };
@@ -317,7 +325,7 @@ impl Store {
     /// Opens a closed database as if its directory could not be written.
     #[cfg(test)]
     pub(crate) fn open_as_if_read_only(path: &Path) -> Store {
-        assert!(!needs_side_files(path).unwrap());
+        assert_eq!(needed_side_file(path), Ok(None));
         let stamp = Stamp::of(&fs::symlink_metadata(path).unwrap());
         Store::open_unchanging(path, stamp).unwrap()
     }
@@ -866,19 +874,41 @@ fn cannot_write_beside(path: &Path) -> bool {
     })
 }
 
-/// Whether there may be more to the database than the file at `path`: a
-/// write-ahead log with something in it, or an index of one, which means that
-/// another program has it open or was killed.
-fn needs_side_files(path: &Path) -> Result<bool, CoreError> {
-    for (file, may_be_empty) in side_files(path, &["-wal", "-shm"]).zip([true, false]) {
+/// The file that says that there may be more to the database than the file at
+/// `path`: a write-ahead log with something in it, or else an index of one, which
+/// means that another program has it open or was killed.
+fn needed_side_file(path: &Path) -> Result<Option<SideFile>, CoreError> {
+    for (file, is_log) in side_files(path, &["-wal", "-shm"]).zip([true, false]) {
         match fs::symlink_metadata(&file) {
-            Ok(meta) if may_be_empty && meta.is_file() && meta.len() == 0 => {}
-            Ok(_) => return Ok(true),
+            Ok(meta) if is_log && meta.is_file() && meta.len() == 0 => {}
+            Ok(_) if is_log => return Ok(Some(SideFile::Log(file))),
+            Ok(_) => return Ok(Some(SideFile::Index(file))),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(io_error(&error, &file)),
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// Why a database next to `file` was not read in a directory that cannot be
+/// written. Without the log, an older state would pass for the present one.
+fn why_not_read(file: &SideFile) -> String {
+    let (file, why) = match file {
+        SideFile::Log(file) => (
+            file,
+            "can hold changes that are not in the database yet, and reading them takes",
+        ),
+        SideFile::Index(file) => (
+            file,
+            "is there, so another program has the vault open or was killed, and reading it then \
+             takes",
+        ),
+    };
+    format!(
+        "{} {why} a data directory that can be written: copy the whole directory to a disk where \
+         it can be",
+        file.display()
+    )
 }
 
 /// Fails if the file at `path` is not as it was at `stamp`: what was read since
@@ -1733,15 +1763,19 @@ mod tests {
     #[test]
     fn log_that_is_not_empty_needs_a_directory_to_write_in() {
         let (tmp, path) = temp_db();
-        assert!(!needs_side_files(&path).unwrap());
+        assert_eq!(needed_side_file(&path), Ok(None));
         let wal = tmp.path().join("vault.db-wal");
         write_private(&wal, b"");
-        assert!(!needs_side_files(&path).unwrap());
+        assert_eq!(needed_side_file(&path), Ok(None));
         write_private(&wal, b"x");
-        assert!(needs_side_files(&path).unwrap());
+        assert_eq!(
+            needed_side_file(&path),
+            Ok(Some(SideFile::Log(wal.clone())))
+        );
         fs::remove_file(&wal).unwrap();
-        write_private(&tmp.path().join("vault.db-shm"), b"");
-        assert!(needs_side_files(&path).unwrap());
+        let shm = tmp.path().join("vault.db-shm");
+        write_private(&shm, b"");
+        assert_eq!(needed_side_file(&path), Ok(Some(SideFile::Index(shm))));
     }
 
     #[test]

@@ -16,8 +16,8 @@
 //! - that no table mentions a vault whose own row is missing, whenever all
 //!   vaults are read or something is not found.
 //!
-//! Any failure is [`CoreError::Integrity`]. An item that passes all of this but
-//! has an encoding that this version does not know is
+//! Any failure is [`CoreError::Integrity`]. Metadata or an item that passes all
+//! of this but has an encoding that this version does not know is
 //! [`CoreError::UnsupportedVersion`]. Writes verify first, then store the
 //! row, the new signed log entry and the new head in one transaction. An `Err`
 //! means the change was not made; once it is committed, the result is `Ok`. The

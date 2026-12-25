@@ -33,6 +33,7 @@ pub struct ImportPlan {
     vaults: Vec<PlannedVault>,
     clashes: Clashes,
     export_limit: Option<&'static str>,
+    items_after: usize,
     /// Every vault there was.
     state: Vec<VaultState>,
 }
@@ -81,6 +82,12 @@ impl ImportPlan {
     #[must_use]
     pub fn vaults(&self) -> &[PlannedVault] {
         &self.vaults
+    }
+
+    /// How many items the account would have, those that are there included.
+    #[must_use]
+    pub fn items_after(&self) -> usize {
+        self.items_after
     }
 
     /// The limit that the account would exceed after the import, so that
@@ -143,9 +150,11 @@ impl Session {
         } else {
             live().map(|v| (v.name.to_lowercase(), v)).collect()
         };
+        let mut items_after = titles.len();
         let mut vaults = Vec::with_capacity(export.vaults().len());
         for (exported_name, items) in export.into_vaults() {
             items.iter().for_each(|item| totals.add_item(item));
+            items_after += items.len();
             // Taken out, so that it is filled only once.
             let (new_name, fills_existing) = match empty.remove(&exported_name.to_lowercase()) {
                 Some(vault) => {
@@ -173,6 +182,7 @@ impl Session {
             vaults,
             clashes,
             export_limit,
+            items_after,
             state,
         })
     }
@@ -782,6 +792,20 @@ mod tests {
         account.session.limit_pages(40 * 16);
         account.session.import(&plan).unwrap();
         assert_eq!(account.again().list_items(None, None).unwrap().len(), 21);
+    }
+
+    #[test]
+    fn plan_counts_the_items_that_are_there() {
+        let mut account = Account::with_item("mine");
+        account.add("deleted");
+        let item = account.session.resolve_item("deleted").unwrap();
+        account.session.delete_item(item, 1).unwrap();
+        let export = vec![vault("a", &["x", "y"]), vault("b", &["z"])];
+        let plan = account.plan(export).unwrap();
+        assert_eq!(plan.items_after(), 4);
+        account.session.import(&plan).unwrap();
+        let listed = account.session.list_items(None, None).unwrap();
+        assert_eq!(listed.len(), 4);
     }
 
     #[test]

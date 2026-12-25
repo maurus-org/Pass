@@ -1579,6 +1579,18 @@ fn e2e_read_only_disk() {
     check_reading(run, out.to_str().unwrap());
     check_refusal_to_write(run, &export);
 
+    // Only what is there is named.
+    let disk = Disk::with(&home).unwrap();
+    let left = disk.home.root().join("vault.db-shm");
+    fs::write(&left, [0; 32768]).unwrap();
+    fs::set_permissions(&left, fs::Permissions::from_mode(0o600)).unwrap();
+    disk.make_read_only();
+    let (code, shown) = disk.home.start(&["list"]).finish();
+    assert_eq!(code, 1, "{shown}");
+    assert!(shown.contains("vault.db-shm"), "{shown}");
+    assert!(!shown.contains("vault.db-wal"), "{shown}");
+    assert!(shown.contains("copy the whole directory"), "{shown}");
+
     // Without a vault, nobody has to think of a password first.
     let empty = Home::empty();
     let disk = Disk::with(&empty).unwrap();
@@ -1649,6 +1661,7 @@ fn e2e_read_only_directory() {
     let (code, shown) = Term::start(run(&["list"])).finish();
     assert_eq!(code, 1, "{shown}");
     assert!(shown.contains("copy the whole directory"), "{shown}");
+    assert!(shown.contains("vault.db-wal"), "{shown}");
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
@@ -1721,6 +1734,22 @@ fn e2e_full_disk_of_the_vault() {
         ],
         "Nothing was imported. Reason: the disk is full",
     );
+
+    // The old password stays, and the new one is not copied.
+    let mut command = run(&["edit", "Mail", "--generate", "--copy"]);
+    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+    let mut term = Term::start(command);
+    term.answer(ASK_PASSWORD, PASSWORD);
+    term.answer("Go on? [y/N]", "y");
+    term.wait_for(&format!("{FULL}Nothing is saved yet.\r\n"));
+    term.answer("Try again? [Y/n]", "n");
+    let (code, shown) = term.finish();
+    // Without a clipboard, trying to copy would end with 3.
+    assert_eq!(code, 1, "{shown}");
+    let end = "mpass: the disk is full; nothing was saved\r\n";
+    assert!(shown.ends_with(end), "{shown}");
+    assert!(!shown.contains("copied"), "{shown}");
+    assert_item(&disk.home, "Mail", &mail());
 
     // Nothing that was typed is lost.
     let mut term = Term::start(run(&["add", "note"]));
@@ -1956,7 +1985,6 @@ fn e2e_hidden_values_are_typed_twice() {
         ("New web address", ""),
         // Its code is shown instead.
         ("New TOTP", "MFRGGZDFMZTWQ2LKMFRGGZDFMZTWQ2LK"),
-        ("Compare it with the site", ""),
         ("Notes (Enter", ""),
         ("“pin”", "c"),
         ("New value", "1-SECRET"),
@@ -4181,6 +4209,35 @@ fn e2e_import_warns_about_control_characters_and_many_items() {
         "{shown}"
     );
     assert!(!shown.contains("SECRET"), "{shown}");
+}
+
+/// Neither the file nor the vault alone has too many.
+#[test]
+fn e2e_import_counts_the_items_that_are_there() {
+    let home = Home::with(|session| {
+        for n in 0..100 {
+            add(session, &note(&format!("item {n}")));
+        }
+    });
+    let mut session = home.session();
+    let passphrase = SecretString::from(PASSPHRASE);
+    // Doubled five times: adding them one by one would take minutes.
+    for _ in 0..5 {
+        let file = export_encrypted(&mut session, &passphrase).unwrap();
+        let export = decrypt_export(&file, &passphrase).unwrap();
+        let plan = session.plan_import(export).unwrap();
+        session.import(&plan).unwrap();
+    }
+    let file = export_to(&home, "file", &mut session);
+    drop(session);
+    let mut term = start_import(&home, &file);
+    term.answer(ASK_IMPORT, "n");
+    let (code, shown) = term.finish();
+    assert_eq!(code, 1, "{shown}");
+    assert!(
+        shown.contains("You would then have 6400 items. That is a lot: "),
+        "{shown}"
+    );
 }
 
 #[test]
