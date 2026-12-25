@@ -59,7 +59,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 
 ## Review Focus
 
-1. **Wrong master password, or a wrong or malformed Secret Key.** The user sees one message, "Could not unlock: wrong master password or Secret Key", with exit code 2. It never says which one was wrong, never panics, and leaves the files untouched. A `secret-key` file that is **missing** is different: whether a file exists is not a secret, so the CLI says so before asking for a password and explains how to restore it (Task 12 review ruling). (Tests: Task 9 `unlock_wrong_password_and_wrong_secret_key_same_error`; Task 12 `e2e_wrong_password`, `e2e_missing_secret_key_file`.)
+1. **Wrong master password, or a wrong Secret Key.** The user sees one message, "Could not unlock: wrong master password or Secret Key", with exit code 2. It never says which one was wrong, never panics, and leaves the files untouched. A `secret-key` file that is **missing or does not parse** (wrong prefix, length or checksum) is different: that is not a secret, so the CLI says so before asking for a password and explains how to restore it (Task 12 review ruling). (Tests: Task 9 `unlock_wrong_password_and_wrong_secret_key_same_error`; Task 12 `e2e_wrong_password`, `e2e_missing_secret_key_file`, `e2e_malformed_secret_key_file`.)
 2. **Corrupt or truncated `vault.db` or `secret-key`.** The app fails closed with a clear message and never rewrites or "repairs" the file. (Tests: Task 8 `open_rejects_corrupt_db`; Task 9 `unlock_rejects_malformed_secret_key_file`.)
 3. **No TTY**, for example piped stdin or cron. The password prompt refuses with "mpass needs an interactive terminal to read the master password". It never reads the password from stdin. (Test: Task 12 `e2e_no_tty_refuses`.)
 4. **No clipboard**, for example over SSH or with no Wayland/X display. `--copy` fails with "No clipboard available; use `mpass show ITEM --reveal`", exit code 3, and the secret is not printed. (`ITEM` is the literal word, so nothing from the vault is echoed.) (Test: Task 14 `copy_without_display_does_not_print_secret`.)
@@ -338,11 +338,11 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
     - `Store::open(path) -> Result<Store, CoreError>`
     - Raw row CRUD for each table below, all inside `fn tx<T>(&mut self, f: impl FnOnce(&Tx) -> Result<T, CoreError>) -> Result<T, CoreError>`.
 - **Schema** (as shipped; `migrations/0001_init.sql` is authoritative):
-  - `meta(key TEXT PK, value BLOB)` — includes `schema_version = 1`.
+  - `meta(key TEXT PK, value BLOB)` — includes `schema_version = 2`.
   - `account(id BLOB PK, kdf_m INT, kdf_t INT, kdf_p INT, salt BLOB, sealed_keys BLOB, x25519_pub BLOB, ed25519_pub BLOB)`
   - `vaults(id BLOB PK, sealed_meta BLOB, current_key_version INT, deleted INT DEFAULT 0)`
   - `vault_key_wraps(vault_id, key_version, member_id, recipient_x25519 BLOB, level INT, commitment BLOB, wrapped BLOB, signer_id BLOB, signature BLOB, PK(vault_id, key_version, member_id))`
-  - `items(id BLOB PK, vault_id BLOB, revision INT, key_version INT, sealed_item_key BLOB, sealed_content BLOB, author_id BLOB, created INT, updated INT, deleted INT DEFAULT 0)`
+  - `items(id BLOB, vault_id BLOB, revision INT, key_version INT, sealed_item_key BLOB, sealed_content BLOB, author_id BLOB, deleted INT DEFAULT 0, PRIMARY KEY (vault_id, id))`
   - `vault_log(vault_id BLOB, seq INT, entry BLOB, PK(vault_id, seq))`
   - `vault_heads(vault_id BLOB PK, len INT, head BLOB)`
 - **Connection setup:**
@@ -382,7 +382,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - `Session::unlock(dir: &DataDir, password: &SecretString) -> Result<Session, CoreError>`
     - Checks permissions, then reads and parses `secret-key`.
     - Derives the keys and unseals the account keys.
-    - Every failure of the parse, derive or unseal step returns `CoreError::Crypto`, which the CLI shows as the single message in Review Focus 1. A malformed `secret-key` file returns the same error.
+    - Every failure of the derive or unseal step returns `CoreError::Crypto`, which the CLI shows as the single message in Review Focus 1. So does a missing `secret-key` file, which the CLI reports before asking for a password. One that does not parse returns `BadSecretKeyFile`.
   - `fn secret_key(&self) -> Result<SecretKey, CoreError>` — re-reads the file, for the emergency kit.
   - Vault methods:
     - `fn create_vault(&mut self, name: &str) -> Result<VaultId, CoreError>`
@@ -421,7 +421,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - `init_then_unlock`
   - `init_creates_personal_vault`
   - `unlock_wrong_password_and_wrong_secret_key_same_error` — both give `CoreError::Crypto` with identical `Display`.
-  - `unlock_rejects_malformed_secret_key_file` — `CoreError::Crypto`, and the file is unchanged.
+  - `unlock_rejects_malformed_secret_key_file` — `CoreError::BadSecretKeyFile`, and the file is unchanged.
   - `add_get_roundtrip`
   - `update_bumps_revision`
   - `delete_then_get_is_not_found`
@@ -512,7 +512,7 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
   - `init`, `emergency-kit`
   - `vault list|create NAME|rename VAULT NAME|delete VAULT` — `delete` asks first, like `rm`.
   - `add login|note [--vault V] [--generate]`
-  - `list [--vault V] [QUERY]`, `show ITEM [--reveal]`, `edit ITEM`
+  - `list [--vault V] [QUERY]`, `show ITEM [--reveal]`, `edit ITEM [--generate [--copy]]`
   - `rm ITEM` — asks "Delete <id> “<title>” (“<username>”, vault “<vault>”)? [y/N]". The id comes first and the quotes “ ” are escaped inside names, so a hostile title cannot pass for another item.
   - `gen [--length N | --words N] [--no-symbols] [--no-digits] [--no-upper]`
   - `totp ITEM` — the code on stdout; the item and the seconds left on stderr.
@@ -534,13 +534,13 @@ Every vault key is HPKE-wrapped to the owner's own identity, so sharing in Phase
 | Code | Errors | Message |
 |---|---|---|
 | 0 | — | ok (also `--help` and `--version`) |
-| 1 | `Usage`, `Cancelled`, `Harden`, `NoVault`, `WhichVault`, `Io` (both), `InvalidInput`, `OutOfMemory`, `Locked`, `UnsupportedVersion` | the specific reason; `NoVault`: "No vault here yet. Run `mpass init`." |
+| 1 | `Usage`, `Cancelled`, `Harden`, `NoVault`, `WhichVault`, `Io` (both), `InvalidInput`, `OutOfMemory`, `Locked`, `UnsupportedVersion`, `BadExport`, `OverLimit`, `BadEntry`, `DiskFull`, `ReadOnly`, `OutcomeUnknown` | the specific reason; `NoVault` names the directory that was searched |
 | 2 | `UnlockFailed` | "Could not unlock: wrong master password or Secret Key" |
 | 3 | `NoClipboard` | per Review Focus 4 |
 | 4 | `Integrity`, and `Core(Crypto)` after unlock | "Vault integrity check failed: <static reason>. The data may be damaged or tampered with. Do not rely on it. Move the whole data directory aside and KEEP it, then restore a backup into an empty one." |
 | 5 | `NotFound`, `NoMatch`, `Ambiguous` | with the candidates |
 | 6 | `Busy`, `Conflict` (core `Changed`) | "vault is busy, try again", or "the vault is busy; nothing was saved" after a declined retry; `Conflict`: another `mpass` changed the item or vault meanwhile, and nothing was saved or deleted |
-| 7 | `IncompleteInit`, a missing `secret-key` file | its own recovery instructions |
+| 7 | `IncompleteInit`, a missing or malformed `secret-key` file | its own recovery instructions |
 | 8 | `NoTty` | per Review Focus 3 |
 
   - Clap exits with 2 on a usage error, which would look like a failed unlock. Use `try_parse` and map its errors to 1, and help and version to 0.

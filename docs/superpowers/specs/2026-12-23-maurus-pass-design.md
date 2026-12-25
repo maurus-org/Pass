@@ -127,7 +127,7 @@ maurus-org/Pass
 
 ### 7.1 Master password → keys
 - Argon2id, random 16-byte salt per account. Default parameters: m = 256 MiB,
-  t = 3, p = 4. They are stored with the account and can only be raised. A
+  t = 3, p = 4. They are stored with the account, and `mpass` only ever raises them. A
   hard floor (m ≥ 64 MiB, t ≥ 3) and ceiling (m ≤ 4 GiB, t ≤ 20, p ≤ 16) are
   enforced on read, so a tampered file can neither downgrade them nor lock
   the app up.
@@ -169,8 +169,10 @@ maurus-org/Pass
   rotation adds a new version, and old versions are kept to read old items.
 - A vault key is wrapped *per member*: HPKE base mode
   (DHKEM-X25519-HKDF-SHA256, HKDF-SHA256, ChaCha20-Poly1305) to the member's
-  X25519 public key. The `info` field binds `vault_id`, `key_version` and
-  `member_id`.
+  X25519 public key. The `info` field is
+  `aad("maurus/vault-key-wrap/v1", [vault_id, member_id, key_version])`, the
+  HPKE AAD is empty, and a wrap is stored as
+  `encapsulated_key (32 bytes) || ciphertext`.
 - Each vault key has a public **commitment**:
   `HKDF-SHA256(salt = none, ikm = vault_key, info = aad("maurus/vault-key-commit/v1", [vault_id, key_version]))`,
   32 bytes. It is one-way, so publishing it reveals nothing about the key.
@@ -202,8 +204,9 @@ maurus-org/Pass
   (AAD = `"maurus/item-content/v1" | vault_id | item_id | revision`).
 - The AAD binds each ciphertext to its place. A server or attacker cannot
   move an item between vaults, swap two items, or roll one back to a stale
-  revision without detection. Rollback is detected because clients track the
-  highest revision they have seen.
+  revision without detection, as long as the client's own record of the latest
+  log head (§7.4a) is intact. That record is not authenticated locally: whoever
+  can edit the whole database file can roll back a vault with it (§9a).
 - Each item revision is signed by its author's Ed25519 key, through its entry
   in the vault log (§7.4a). Clients reject
   revisions whose author lacked Write at that time. This keeps a compromised
@@ -220,7 +223,9 @@ Bodies (tag in brackets):
 - [2] `Meta {revision, key_version, meta_hash}`. The vault's name and whether
   it is deleted. Revisions start at 1 and step by 1. `meta_hash` is SHA-256 of
   the sealed metadata, whose plaintext is
-  `0x01 | deleted (1 byte, 0 or 1) | name (UTF-8)`, concatenated. Deleting a
+  `0x01 | deleted (1 byte, 0 or 1) | name (UTF-8)`, concatenated. It is padded
+  like item content and sealed with the vault key
+  (AAD = `"maurus/vault-meta/v1" | vault_id | key_version`). Deleting a
   vault is therefore a signed Meta revision, and is refused while it has live
   items. The entry does not show the deletion in clear, so readers check it
   after decrypting the metadata.
@@ -343,7 +348,9 @@ VaultGrant     vault_id, subject (member | role), level (Read|Write|Manage)
 VaultKeyWrap   vault_id, key_version, member_id, recipient_x25519, level,
                commitment, hpke_ciphertext, signer_id, signature
 Item           id, vault_id, revision, key_version, sealed_item_key,
-               sealed_content, author_id, created/updated time, deleted
+               sealed_content, author_id, deleted
+               (id is unique within its vault; no times are stored,
+               because nothing would authenticate them)
 VaultLogEntry  vault_id, seq, signed entry (§7.4a); carries the signature for
                every item and metadata change
 ```
@@ -407,7 +414,7 @@ mpass list [--vault V] [QUERY]     titles/usernames/urls, never passwords
 mpass show ITEM [--reveal]         password, TOTP secret, notes and hidden fields masked
                                    unless --reveal
 mpass get ITEM [FIELD] --copy      copy to clipboard, auto-clear after 30 s
-mpass edit ITEM | mpass rm ITEM
+mpass edit ITEM [--generate [--copy]] | mpass rm ITEM
 mpass gen [--length N | --words N] [--no-symbols] ...
 mpass totp ITEM [--copy]
 mpass export --encrypted FILE      sealed with a separate export passphrase (Argon2id + XChaCha20-Poly1305),
